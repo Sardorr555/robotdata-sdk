@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "robotdata-sdk"  # working name, check availability on PyPI before first release
+version = "0.0.1.dev0"
+description = "Record, validate and version robot learning datasets locally (Community edition)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10,<3.13"
+classifiers = [
+    "Development Status :: 1 - Planning",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Core must work without GPU, PyTorch or TensorFlow (spec §13).
+dependencies = [
+    "pyarrow",
+]
+
+[project.optional-dependencies]
+video = ["av"]
+gym = ["gymnasium"]
+torch = ["torch"]
+hdf5 = ["h5py"]
+rlds = ["tensorflow-datasets"]
+lerobot = ["lerobot==0.7.1"]
+# Spec §04: rerun-sdk >=0.38.1,<0.46.0; never imported by the core at startup.
+viz = ["rerun-sdk>=0.38.1,<0.46.0"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+robotdata = "robotdata_sdk.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/robotdata_sdk"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
