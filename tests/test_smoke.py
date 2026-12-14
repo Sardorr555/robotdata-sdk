@@ -6,5 +6,5 @@ def test_version():
     assert robotdata_sdk.__version__
 
 
-def test_cli_stub_returns_not_implemented():
-    assert main(["doctor"]) == 2
+def test_cli_unimplemented_commands_say_so():
+    assert main(["sync"]) == 2

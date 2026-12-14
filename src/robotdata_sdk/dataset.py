@@ -1,0 +1,162 @@
+"""Read a local archive without network and verify it (spec §10, §11, §13)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from robotdata_sdk._util import read_json, sha256_file
+from robotdata_sdk.schema import SourceSchema
+from robotdata_sdk.storage import Layout, read_manifest
+
+
+@dataclass
+class Issue:
+    code: str
+    message: str
+    path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"code": self.code, "message": self.message, "path": self.path}
+
+
+@dataclass
+class EpisodeCheck:
+    episode_id: str
+    status: str  # ready | incomplete | quarantined | recording
+    rows: int = 0
+    seq_count: int = 0
+    dropped: int = 0
+    issues: list[Issue] = field(default_factory=list)
+
+
+class Episode:
+    def __init__(self, dataset: Dataset, episode_id: str):
+        self.dataset = dataset
+        self.episode_id = episode_id
+        self.meta: dict[str, Any] = read_json(dataset.layout.episode_file(episode_id))
+
+    def __repr__(self) -> str:
+        return (f"Episode({self.episode_id[:8]}, task={self.meta.get('task')!r}, "
+                f"status={self.status}, outcome={self.meta.get('outcome')})")
+
+    @property
+    def status(self) -> str:
+        return self.meta.get("status", "unknown")
+
+    @property
+    def manifest(self) -> dict[str, Any] | None:
+        m, _ = read_manifest(self.dataset.layout, self.episode_id)
+        return m
+
+    def part_paths(self) -> list[Path]:
+        """Parts from the manifest, or (for incomplete episodes) whatever is durable on disk."""
+        m = self.manifest
+        if m is not None:
+            return [self.dataset.root / p["path"] for p in m["parts"]]
+        parts_dir = self.dataset.layout.episode_dir(self.episode_id) / "parts"
+        return sorted(parts_dir.glob("steps-*.parquet")) if parts_dir.exists() else []
+
+    def read(self, columns: list[str] | None = None) -> pa.Table:
+        tables = [pq.read_table(p, columns=columns) for p in self.part_paths()]
+        if not tables:
+            schema = self.dataset.schema_for(self.meta["source_id"])
+            return schema.arrow_schema().empty_table() if schema else pa.table({})
+        return pa.concat_tables(tables)
+
+    def check(self) -> EpisodeCheck:
+        return self.dataset.check_episode(self.episode_id)
+
+
+class Dataset:
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.layout = Layout(self.root)
+        if not self.layout.is_archive():
+            raise FileNotFoundError(f"{self.root} is not a robotdata archive (no robotdata.json)")
+
+    @classmethod
+    def open(cls, path: str | Path) -> Dataset:
+        return cls(path)
+
+    def __len__(self) -> int:
+        return len(self.layout.episode_ids())
+
+    def __iter__(self) -> Iterator[Episode]:
+        return iter(self.episodes())
+
+    def episodes(self, **filters: Any) -> list[Episode]:
+        """All episodes, optionally filtered by metadata, e.g. episodes(task="pick")."""
+        out = []
+        for ep_id in self.layout.episode_ids():
+            ep = Episode(self, ep_id)
+            if all(ep.meta.get(k) == v for k, v in filters.items()):
+                out.append(ep)
+        return sorted(out, key=lambda e: (e.meta.get("started_at_utc") or "", e.episode_id))
+
+    def episode(self, episode_id: str) -> Episode:
+        if not self.layout.episode_file(episode_id).exists():
+            raise KeyError(episode_id)
+        return Episode(self, episode_id)
+
+    def schema_for(self, source_id: str) -> SourceSchema | None:
+        p = self.layout.schema_file(source_id)
+        return SourceSchema.load(p) if p.exists() else None
+
+    # -- verification ------------------------------------------------------
+    def check_episode(self, episode_id: str) -> EpisodeCheck:
+        meta = read_json(self.layout.episode_file(episode_id))
+        manifest, err = read_manifest(self.layout, episode_id)
+        if meta.get("status") == "recording" and manifest is None:
+            return EpisodeCheck(episode_id, "recording",
+                                issues=[Issue("NOT_CLOSED", "episode is still recording or the "
+                                              "recorder was cut off; reopen Recorder to recover")])
+        if manifest is None:
+            return EpisodeCheck(episode_id, "incomplete",
+                                issues=[Issue("MISSING_PART", "no final manifest; only durable "
+                                              "parts are readable")])
+        chk = EpisodeCheck(episode_id, "ready", seq_count=manifest["steps"]["seq_count"],
+                           dropped=manifest["steps"]["dropped"])
+        if err:
+            chk.issues.append(Issue(err, "manifest checksum does not match",
+                                    self.layout.rel(self.layout.manifest_file(episode_id))))
+        covered = 0
+        for p in manifest["parts"]:
+            path = self.root / p["path"]
+            if not path.exists():
+                chk.issues.append(Issue("MISSING_PART", "part file is missing", p["path"]))
+                continue
+            if path.stat().st_size != p["bytes"] or sha256_file(path) != p["sha256"]:
+                chk.issues.append(Issue("HASH_MISMATCH", "part content changed", p["path"]))
+                continue
+            try:
+                n = pq.ParquetFile(path).metadata.num_rows
+            except Exception as e:
+                chk.issues.append(Issue("DECODE_FAILED", str(e), p["path"]))
+                continue
+            if n != p["rows"]:
+                chk.issues.append(Issue("DECODE_FAILED", f"{n} rows, manifest says {p['rows']}",
+                                        p["path"]))
+            covered += p["rows"]
+        chk.rows = covered
+        if not chk.issues and covered + chk.dropped != chk.seq_count:
+            chk.issues.append(Issue("MISSING_PART",
+                                    f"{chk.seq_count} seq issued, {covered} stored, "
+                                    f"{chk.dropped} dropped"))
+        schema = self.schema_for(meta["source_id"])
+        if schema is None or schema.schema_hash != meta["schema_hash"]:
+            alt = self.layout.schema_file(meta["source_id"]).with_name(
+                f"schema-{meta['schema_hash'][:12]}.json")
+            if not alt.exists():
+                chk.issues.append(Issue("SCHEMA_MISMATCH", "schema for this episode not found"))
+        if chk.issues:
+            chk.status = "quarantined"
+        return chk
+
+    def verify(self) -> list[EpisodeCheck]:
+        return [self.check_episode(e) for e in self.layout.episode_ids()]

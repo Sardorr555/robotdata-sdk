@@ -4,7 +4,46 @@ Open-source Python SDK for robot learning data (Community edition).
 
 Connect a robot application or a Gymnasium environment once. The SDK then records every attempt automatically, validates finished episodes and keeps a versioned local dataset that a PyTorch training loop can follow. It works fully offline, with no account.
 
-> Status: stage 1, early skeleton. Nothing is usable yet.
+> Status: stage 1, early development. Local recording, the Gymnasium wrapper and archive
+> verification work. See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Quick start
+
+```python
+import gymnasium as gym
+from robotdata_sdk import Recorder, Dataset
+
+with Recorder.local("./runs", source="sim-01") as rec:
+    env = rec.wrap_gymnasium(gym.make("CartPole-v1"), task="balance",
+                             mode="train_rollout", policy_id="random@0")
+    obs, info = env.reset(seed=0)
+    while True:
+        obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+        if terminated or truncated:
+            break
+    env.close()
+
+ds = Dataset.open("./runs")
+for ep in ds.episodes():
+    print(ep, ep.read().num_rows, ep.check().status)
+```
+
+Your own robot loop, without Gymnasium:
+
+```python
+rec = Recorder.local("./runs", source="arm-01", schema="schemas/arm-v1.example.json")
+rec.start_episode("pick", mode="demonstration")
+rec.try_log({"observation": {"state": q, "gripper": g}, "action_sent": cmd,
+             "action_source": "human"})   # never blocks: "accepted" or "dropped"
+rec.end_episode(outcome="success")
+rec.close()
+```
+
+```bash
+robotdata doctor
+robotdata scan ./runs
+robotdata verify ./runs
+```
 
 ## Planned features (stage 1)
 

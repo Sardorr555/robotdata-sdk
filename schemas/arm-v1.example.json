@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "name": "arm-v1",
+  "observation": {
+    "state": {
+      "dtype": "float32",
+      "shape": [
+        6
+      ],
+      "unit": "rad",
+      "names": [
+        "j1",
+        "j2",
+        "j3",
+        "j4",
+        "j5",
+        "j6"
+      ]
+    },
+    "gripper": {
+      "dtype": "float32",
+      "shape": [],
+      "unit": "m"
+    }
+  },
+  "action": {
+    "dtype": "float32",
+    "shape": [
+      6
+    ],
+    "unit": "rad"
+  }
+}
