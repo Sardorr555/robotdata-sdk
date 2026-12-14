@@ -177,3 +177,22 @@ def test_schema_file_persisted(tmp_path):
     with Recorder.local(tmp_path, source="arm-01", schema=s):
         pass
     assert Dataset.open(tmp_path).schema_for("arm-01").schema_hash == s.schema_hash
+
+
+def test_writer_error_does_not_hang_and_is_reported(tmp_path, arm_schema, monkeypatch):
+    def boom(self):
+        raise OSError("disk unplugged")
+
+    monkeypatch.setattr("robotdata_sdk.storage.PartWriter.write", boom)
+    rec = Recorder.local(tmp_path, source="arm-01", schema=arm_schema)
+    rec.start_episode("pick", mode="demonstration", episode_id="ep-x")
+    for t, s in fake_arm_steps(5):
+        rec.try_log(s, t_ns=t)
+    rec.end_episode("success")
+    t0 = time.monotonic()
+    with pytest.warns(RuntimeWarning, match="disk unplugged"):
+        rec.close(timeout=10)
+    assert time.monotonic() - t0 < 5
+    assert "OSError: disk unplugged" in rec.status().errors[0]
+    # the episode never got a manifest: it is not presented as ready
+    assert Dataset.open(tmp_path).check_episode("ep-x").status == "recording"

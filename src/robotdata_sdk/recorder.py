@@ -14,6 +14,7 @@ import queue
 import shutil
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -250,6 +251,9 @@ class Recorder:
         self._writer.join(timeout)
         self._closed = True
         self._journal.close()
+        if self._errors:
+            warnings.warn(f"robotdata writer reported {len(self._errors)} error(s); first: "
+                          f"{self._errors[0]}", RuntimeWarning, stacklevel=2)
         return self._pending
 
     def _check_open(self) -> None:
@@ -314,6 +318,8 @@ class Recorder:
                 if msg is not None and msg[0] == "step":
                     with self._pending_lock:
                         self._pending -= 1
+                if msg is not None and msg[0] == "stop":
+                    return
                 if msg is not None and msg[0] == "flush":
                     msg[1].set()
 

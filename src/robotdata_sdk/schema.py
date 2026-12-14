@@ -88,8 +88,11 @@ class FieldSpec:
         return int(np.prod(self.shape)) if self.shape else 1
 
     def arrow_type(self) -> pa.DataType:
+        # Arrays are stored flattened (row-major) as variable-size lists: Parquet round-trips
+        # of fixed-size lists with nulls differ across pyarrow versions. The schema keeps the
+        # real shape, and every value is checked against it before it is written.
         base = pa.from_numpy_dtype(np.dtype(self.dtype))
-        return pa.list_(base, self.size) if self.shape else base
+        return pa.list_(base) if self.shape else base
 
     def coerce(self, value: Any, column: str) -> Any:
         """Validate one value and return what goes into the Arrow column."""

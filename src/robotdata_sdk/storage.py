@@ -203,9 +203,9 @@ class PartWriter:
         """Write buffered rows as one part: temp file, fsync, atomic rename, hash."""
         if not self.rows:
             return None
-        cols = {name: [r.get(name) for r in self.rows] for name in self.arrow_schema.names}
         table = pa.table(
-            {f.name: pa.array(cols[f.name], type=f.type) for f in self.arrow_schema},
+            {f.name: pa.array([r.get(f.name) for r in self.rows], type=f.type)
+             for f in self.arrow_schema},
             schema=self.arrow_schema,
         )
         final = self.layout.part_file(self.episode_id, self.stream_id, self.next_part)

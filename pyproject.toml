@@ -20,7 +20,7 @@ classifiers = [
 ]
 # Core must work without GPU, PyTorch or TensorFlow (spec §13).
 dependencies = [
-    "numpy>=1.24",
+    "numpy>=1.26",
     "pyarrow>=14",
 ]
 
@@ -47,6 +47,7 @@ target-version = "py310"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = ["error:robotdata writer:RuntimeWarning"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
