@@ -50,7 +50,7 @@ def test_fixture_shape_matches_c03_requirements():
 
 def test_import_values_match_source(tmp_path):
     rep = import_lerobot(FIXTURE, tmp_path / "arc")
-    assert rep.counts == {"ready": 3, "duplicate": 0, "incomplete": 0, "rejected": 0}
+    assert rep.counts == {"ready": 3, "duplicate": 0, "incomplete": 0, "rejected": 0, "excluded": 0}
     raw = pq.read_table(FIXTURE / DATA).to_pydict()
     ds = Dataset.open(tmp_path / "arc")
     assert [c.status for c in ds.verify()] == ["ready"] * 3
@@ -88,7 +88,8 @@ def test_videos_referenced_in_place_with_ranges(tmp_path):
 def test_reimport_creates_no_duplicates(tmp_path):
     import_lerobot(FIXTURE, tmp_path / "arc")
     again = import_lerobot(FIXTURE, tmp_path / "arc")
-    assert again.counts == {"ready": 0, "duplicate": 3, "incomplete": 0, "rejected": 0}
+    assert again.counts == {"ready": 0, "duplicate": 3, "incomplete": 0, "rejected": 0,
+                            "excluded": 0}
     assert len(Dataset.open(tmp_path / "arc")) == 3
 
 
@@ -123,7 +124,7 @@ def test_defective_episodes_are_reported_and_good_ones_imported(tmp_path, src):
 
     rewrite_data(src, damage)
     rep = import_lerobot(src, tmp_path / "arc")
-    assert rep.counts == {"ready": 1, "duplicate": 0, "incomplete": 1, "rejected": 1}
+    assert rep.counts == {"ready": 1, "duplicate": 0, "incomplete": 1, "rejected": 1, "excluded": 0}
     by_ep = {i.episode_index: i for i in rep.issues}
     assert by_ep[1].code == "MISSING_PART" and by_ep[1].path == DATA and by_ep[1].fix
     assert by_ep[2].code == "BAD_VALUE" and by_ep[2].field == "action_sent"

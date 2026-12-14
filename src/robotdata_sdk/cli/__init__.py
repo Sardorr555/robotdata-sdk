@@ -96,6 +96,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if unsupported:
             print(f"  needs a decision: {', '.join(unsupported)} (map to 'ignore' to skip)")
         return 0
+    other = _scan_other_formats(args)
+    if other is not None:
+        return other
     ds = _open(args.path)
     if ds is None:
         return 2
@@ -111,6 +114,49 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(f"{m['episode_id'][:8]:<10} {str(m.get('source_id'))[:12]:<12} "
               f"{str(m.get('task'))[:14]:<14} {str(m.get('mode')):<14} {e.status:<11} "
               f"{str(m.get('outcome')):<9} {str(m.get('end_reason')):<11}")
+    return 0
+
+
+def _has_hdf5(path: Path) -> bool:
+    if path.is_file():
+        return path.suffix.lower() in (".hdf5", ".h5")
+    return path.is_dir() and any(p.suffix.lower() in (".hdf5", ".h5") for p in path.rglob("*"))
+
+
+def _scan_other_formats(args: argparse.Namespace) -> int | None:
+    """RLDS (TFDS folder) or HDF5 episode files; None when the path is neither."""
+    path = Path(args.path)
+    if (path / "robotdata.json").exists():
+        return None
+    desc = None
+    if any(path.glob("**/dataset_info.json")) or (path / "dataset_info.json").exists():
+        from robotdata_sdk.adapters.rlds import RLDSFormatError, RLDSSource
+        try:
+            desc = RLDSSource(path).describe()
+        except RLDSFormatError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        header = (f"RLDS dataset {desc['name']} at {desc['root']}\n  splits: "
+                  + ", ".join(f"{k} ({v} episodes)" for k, v in desc["splits"].items()))
+        fields = desc["features"]
+    elif _has_hdf5(path):
+        from robotdata_sdk.adapters.hdf5 import describe_hdf5
+        desc = describe_hdf5(path)
+        header = (f"HDF5 episodes at {desc['root']}\n  {desc['files']} files, first: "
+                  f"{desc['first_file']}, attrs: {desc['attrs']}")
+        fields = desc["datasets"]
+    if desc is None:
+        return None
+    if args.json:
+        print(json.dumps(desc, indent=2, ensure_ascii=False, default=str))
+        return 0
+    print(header)
+    print("  field map (field -> target):")
+    for name, f in fields.items():
+        print(f"    {name:<32} {str(f['dtype']):<8} {str(f['shape']):<14} -> {f['maps_to']}")
+    unsupported = [n for n, f in fields.items() if f["maps_to"] == "unsupported"]
+    if unsupported:
+        print(f"  needs a decision: {', '.join(unsupported)} (map to 'ignore' to skip)")
     return 0
 
 
@@ -148,14 +194,22 @@ def _load_map(path: str | None) -> dict[str, str] | None:
 
 
 def cmd_import(args: argparse.Namespace) -> int:
-    from robotdata_sdk.adapters.lerobot import LeRobotFormatError, import_lerobot
     from robotdata_sdk.schema import SchemaError
 
+    common = {"source_id": args.source, "field_map": _load_map(args.map), "mode": args.mode,
+              "action_source": args.action_source, "split": args.split}
     try:
-        rep = import_lerobot(args.src, args.into, source_id=args.source,
-                             field_map=_load_map(args.map), mode=args.mode,
-                             action_source=args.action_source, split=args.split)
-    except (LeRobotFormatError, SchemaError) as e:
+        if args.format == "lerobot":
+            from robotdata_sdk.adapters.lerobot import import_lerobot
+            rep = import_lerobot(args.src, args.into, **common)
+        elif args.format == "hdf5":
+            from robotdata_sdk.adapters.hdf5 import import_hdf5
+            rep = import_hdf5(args.src, args.into, fps=args.fps, task=args.task, **common)
+        else:
+            from robotdata_sdk.adapters.rlds import import_rlds
+            rep = import_rlds(args.src, args.into, fps=args.fps, tfds_split=args.tfds_split,
+                              last_step_action=args.last_step_action, **common)
+    except (ValueError, SchemaError) as e:  # format errors subclass ValueError
         print(f"error: {e}", file=sys.stderr)
         return 2
     if args.json:
@@ -164,7 +218,8 @@ def cmd_import(args: argparse.Namespace) -> int:
         c = rep.counts
         print(f"imported {args.src} -> {args.into} as source {rep.source_id!r}")
         print(f"  ready {c['ready']}, duplicate {c['duplicate']}, "
-              f"incomplete {c['incomplete']}, rejected {c['rejected']}")
+              f"incomplete {c['incomplete']}, rejected {c['rejected']}, "
+              f"excluded {c['excluded']}")
         for i in rep.issues:
             where = " ".join(f"{k}={v}" for k, v in (("path", i.path), ("field", i.field),
                                                       ("expected", i.expected)) if v)
@@ -174,7 +229,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         for w in rep.warnings:
             print(f"  warning: episode {w.episode_index}: {w.code}: {w.message}")
         print(f"  report: imports/{rep.import_id}.json")
-    return 1 if rep.incomplete or rep.rejected else 0
+    return 1 if rep.errors else 0
 
 
 def cmd_export(args: argparse.Namespace) -> int:
@@ -224,7 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.set_defaults(func=cmd_verify)
 
     i = sub.add_parser("import", help="import a dataset into an archive")
-    i.add_argument("format", choices=["lerobot"])
+    i.add_argument("format", choices=["lerobot", "hdf5", "rlds"])
     i.add_argument("src", help="dataset folder")
     i.add_argument("--into", required=True, help="archive folder (created if needed)")
     i.add_argument("--source", help="source id (default: lerobot-<folder name>)")
@@ -233,6 +288,11 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--action-source", default="unknown",
                    choices=["policy", "human", "unknown"])
     i.add_argument("--split", default="train", choices=["train", "validation", "test"])
+    i.add_argument("--fps", type=float, help="hdf5/rlds without timestamps: frame rate")
+    i.add_argument("--task", help="hdf5: task name (default: folder name)")
+    i.add_argument("--tfds-split", default="train", help="rlds: TFDS split to read")
+    i.add_argument("--last-step-action", default="drop", choices=["drop", "keep"],
+                   help="rlds: the last step's action is undefined in RLDS (default drop)")
     i.add_argument("--json", action="store_true")
     i.set_defaults(func=cmd_import)
 

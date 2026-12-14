@@ -45,7 +45,7 @@ robotdata scan ./runs
 robotdata verify ./runs
 ```
 
-### Existing LeRobot v3 datasets
+### Existing datasets: LeRobot v3, HDF5, RLDS
 
 ```bash
 robotdata scan path/to/lerobot_dataset                 # structure, field map, first steps
@@ -53,7 +53,17 @@ robotdata import lerobot path/to/lerobot_dataset --into ./runs --action-source h
 robotdata export lerobot ./runs ./export_v3            # new folder, read back and compared
 ```
 
-Importing twice creates no duplicates. Videos stay where they are and are checked by SHA-256.
+HDF5 (one episode per file, ALOHA layout) and RLDS (TFDS folder) work the same way:
+
+```bash
+robotdata scan path/to/hdf5_folder
+robotdata import hdf5 path/to/hdf5_folder --into ./runs          # --fps if no /timestamps
+robotdata import rlds path/to/tfds_dataset --into ./runs --fps 10 --map map.json
+```
+
+`robotdata scan` shows how every field will be mapped. Fields it cannot map (e.g. RLDS
+images for now) must be set to `"ignore"` in a JSON map before importing; nothing is dropped
+silently. Importing twice creates no duplicates. Videos stay where they are and are checked by SHA-256.
 Broken episodes are reported with path, field and a suggested fix; good ones still import.
 
 ## Planned features (stage 1)

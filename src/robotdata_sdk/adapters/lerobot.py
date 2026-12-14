@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,70 +37,36 @@ import pyarrow.parquet as pq
 from robotdata_sdk._util import (
     atomic_write_bytes,
     atomic_write_json,
-    canonical_json,
     new_id,
     read_json,
-    sha256_bytes,
     sha256_file,
     utc_now_iso,
 )
 from robotdata_sdk._version import __version__
+from robotdata_sdk.adapters.common import (
+    ImportIssue,
+    ImportReport,
+    base_meta,
+    coerce_or_issue,
+    content_hash,
+    episode_id_for,
+    remember_field_map,
+    resolve_field_map,
+    revision_hash,
+    save_import_record,
+    write_imported_episode,
+)
 from robotdata_sdk.schema import FieldSpec, SchemaError, SourceSchema
-from robotdata_sdk.storage import Journal, Layout, PartWriter, save_schema, write_manifest
+from robotdata_sdk.storage import Journal, Layout, save_schema
 
 DEFAULT_FEATURES = ("timestamp", "frame_index", "episode_index", "index", "task_index")
 SUPPORTED_VERSIONS = ("v3.0",)
 NUMERIC = {"float16", "float32", "float64", "int8", "int16", "int32", "int64",
            "uint8", "uint16", "uint32", "uint64", "bool"}
-_ID_NAMESPACE = uuid.UUID("6f1c7b0e-2d4a-4d8e-9a51-6a2f6b0c9e11")
 
 
 class LeRobotFormatError(ValueError):
     """The folder is not a readable LeRobot v3 dataset."""
-
-
-@dataclass
-class ImportIssue:
-    code: str
-    message: str
-    episode_index: int | None = None
-    path: str | None = None
-    field: str | None = None
-    expected: str | None = None
-    fix: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {k: v for k, v in self.__dict__.items() if v is not None}
-
-
-@dataclass
-class ImportReport:
-    import_id: str
-    source_id: str
-    source_path: str
-    ready: list[str] = field(default_factory=list)
-    duplicate: list[str] = field(default_factory=list)
-    incomplete: list[int] = field(default_factory=list)
-    rejected: list[int] = field(default_factory=list)
-    issues: list[ImportIssue] = field(default_factory=list)
-    warnings: list[ImportIssue] = field(default_factory=list)
-    episode_map: dict[int, str] = field(default_factory=dict)
-
-    @property
-    def counts(self) -> dict[str, int]:
-        return {"ready": len(self.ready), "duplicate": len(self.duplicate),
-                "incomplete": len(self.incomplete), "rejected": len(self.rejected)}
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "import_id": self.import_id, "source_id": self.source_id,
-            "source_path": self.source_path, "counts": self.counts,
-            "ready": self.ready, "duplicate": self.duplicate,
-            "incomplete": self.incomplete, "rejected": self.rejected,
-            "issues": [i.to_dict() for i in self.issues],
-            "warnings": [i.to_dict() for i in self.warnings],
-            "episode_map": {str(k): v for k, v in sorted(self.episode_map.items())},
-        }
 
 
 # --------------------------------------------------------------------------- reading
@@ -285,26 +250,17 @@ def schema_from_lerobot(name: str, features: dict[str, dict[str, Any]],
     return SourceSchema(name=name, observation=obs, action=action)
 
 
-def _features_hash(features: dict[str, dict[str, Any]]) -> str:
-    slim = {k: {"dtype": f.get("dtype"), "shape": list(f.get("shape", []))}
-            for k, f in features.items()}
-    return sha256_bytes(canonical_json(slim))
-
-
 # --------------------------------------------------------------------------- import
 
 
-def _content_hash(rows: pa.Table, columns: list[str], extra: dict[str, Any]) -> str:
-    """Deterministic hash of an attempt's content (independent of path and import time)."""
-    h = []
-    for c in sorted(columns):
+def _table_arrays(rows: pa.Table, columns: list[str]) -> dict[str, np.ndarray]:
+    out = {}
+    for c in columns:
         arr = rows[c].combine_chunks()
-        flat = arr.flatten() if pa.types.is_fixed_size_list(arr.type) or \
-            pa.types.is_list(arr.type) else arr
-        np_arr = flat.to_numpy(zero_copy_only=False)
-        h.append(c + ":" + sha256_bytes(np.ascontiguousarray(np_arr).tobytes()))
-    h.append(canonical_json(extra).decode())
-    return sha256_bytes("\n".join(h).encode())
+        if pa.types.is_fixed_size_list(arr.type) or pa.types.is_list(arr.type):
+            arr = arr.flatten()
+        out[c] = arr.to_numpy(zero_copy_only=False)
+    return out
 
 
 def import_lerobot(src: str | Path, archive: str | Path, *, source_id: str | None = None,
@@ -316,16 +272,13 @@ def import_lerobot(src: str | Path, archive: str | Path, *, source_id: str | Non
     layout = Layout(archive)
     layout.init()
     source_id = source_id or "lerobot-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", source.root.name)
-    fmap = _resolve_field_map(layout, source_id, source.features, field_map)
-    unsupported = sorted(k for k, t in fmap.items() if t == "unsupported")
-    if unsupported:
-        raise SchemaError(
-            f"features with no supported mapping: {unsupported}. Map them to 'ignore' "
-            "explicitly to import without them (their data will not be imported)")
+    signature = {k: f for k, f in source.features.items() if k not in DEFAULT_FEATURES}
+    fmap = resolve_field_map(layout, source_id, signature,
+                             default_field_map(source.features), field_map)
     schema = schema_from_lerobot(source_id, source.features, fmap)
     save_schema(layout, source_id, schema)
-    # what the values mean is part of the revision: same map + same meaning -> same record
-    map_hash = sha256_bytes(canonical_json({"field_map": fmap, "action_source": action_source}))
+    remember_field_map(layout, source_id, signature, fmap)
+    rev = revision_hash(fmap, action_source=action_source)
 
     report = ImportReport(import_id=new_id(), source_id=source_id, source_path=str(source.root))
     journal = Journal(layout.journal)
@@ -337,58 +290,27 @@ def import_lerobot(src: str | Path, archive: str | Path, *, source_id: str | Non
                 "COUNT_MISMATCH", f"info.json says {source.info.get('total_episodes')} "
                 f"episodes, meta/episodes lists {len(meta_eps)}", path="meta/info.json"))
         for ep in meta_eps:
-            _import_episode(source, layout, journal, schema, fmap, map_hash, ep, report,
+            _import_episode(source, layout, journal, schema, fmap, rev, ep, report,
                             video_hash_cache, source_id=source_id, mode=mode,
                             action_source=action_source, split=split, dataset_id=dataset_id)
     finally:
         journal.close()
-    record = {
-        **report.to_dict(), "format": "lerobot",
-        "codebase_version": source.info.get("codebase_version"),
-        "fps": source.fps, "robot_type": source.info.get("robot_type"),
-        "info_sha256": sha256_file(source.root / "meta" / "info.json"),
-        "field_map": fmap, "field_map_hash": map_hash,
-        "features": source.features, "imported_at_utc": utc_now_iso(),
-        "sdk_version": __version__,
-    }
-    atomic_write_json(layout.root / "imports" / f"{report.import_id}.json", record)
+    save_import_record(
+        layout, report, format="lerobot", codebase_version=source.info.get("codebase_version"),
+        fps=source.fps, robot_type=source.info.get("robot_type"),
+        info_sha256=sha256_file(source.root / "meta" / "info.json"),
+        field_map=fmap, field_map_hash=rev, features=source.features)
     return report
 
 
-def _resolve_field_map(layout: Layout, source_id: str, features: dict[str, Any],
-                       given: dict[str, str] | None) -> dict[str, str]:
-    """Explicit map > saved map for this source (same features) > default map."""
-    saved_path = layout.root / "sources" / source_id / "fieldmap.json"
-    fhash = _features_hash(features)
-    if given is not None:
-        fmap = {**default_field_map(features), **given}
-    elif saved_path.exists():
-        saved = read_json(saved_path)
-        if saved["features_hash"] != fhash:
-            raise SchemaError(
-                f"source {source_id!r} was imported with different features before; "
-                "pass an explicit field map (or another source id) to confirm the new mapping")
-        fmap = saved["field_map"]
-    else:
-        fmap = default_field_map(features)
-    unknown = set(fmap) - set(features)
-    if unknown:
-        raise SchemaError(f"field map names features that are not in the dataset: "
-                          f"{sorted(unknown)}")
-    atomic_write_json(saved_path, {"features_hash": fhash, "field_map": fmap,
-                                   "saved_at_utc": utc_now_iso()})
-    return fmap
-
-
 def _import_episode(source: LeRobotSource, layout: Layout, journal: Journal,
-                    schema: SourceSchema, fmap: dict[str, str], map_hash: str,
+                    schema: SourceSchema, fmap: dict[str, str], rev: str,
                     ep: dict[str, Any], report: ImportReport,
                     video_cache: dict[Path, tuple[str, int]], **opts: Any) -> None:
     idx = int(ep["episode_index"])
 
     def fail(kind: str, code: str, msg: str, **kw: Any) -> None:
-        report.issues.append(ImportIssue(code, msg, episode_index=idx, **kw))
-        (report.incomplete if kind == "incomplete" else report.rejected).append(idx)
+        report.fail(kind, code, msg, idx, **kw)
 
     # --- rows -------------------------------------------------------------
     try:
@@ -465,12 +387,10 @@ def _import_episode(source: LeRobotSource, layout: Layout, journal: Journal,
         if step["action_sent"] is None:
             return fail("rejected", "MISSING_ACTION", f"frame {i} has no action",
                         path=rel_data, field=action_feat)
-        try:
-            row = schema.coerce_step(step)
-        except SchemaError as e:
-            field_name = str(e).split(":", 1)[0]
-            return fail("rejected", "BAD_VALUE", f"frame {i}: {e}", path=rel_data,
-                        field=field_name, expected="finite values of the declared shape",
+        row, err, bad_field = coerce_or_issue(schema, step, i)
+        if row is None:
+            return fail("rejected", "BAD_VALUE", err, path=rel_data, field=bad_field,
+                        expected="finite values of the declared shape",
                         fix="fix or drop this episode in the source dataset")
         row["seq"] = i
         row["t_ns"] = int(round(float(ts[i]) * 1e9))
@@ -516,11 +436,11 @@ def _import_episode(source: LeRobotSource, layout: Layout, journal: Journal,
 
     # --- identity, dedup ---------------------------------------------------------
     hashed_cols = [f for f, t in fmap.items() if t not in ("video", "ignore")]
-    origin_id = "lerobot:" + _content_hash(
-        rows, hashed_cols + ["timestamp"],
+    origin_id = "lerobot:" + content_hash(
+        _table_arrays(rows, hashed_cols + ["timestamp"]),
         {"source_id": opts["source_id"],
          "videos": [(s["stream_id"], s["sha256"], s["from_s"], s["to_s"]) for s in streams]})
-    episode_id = str(uuid.uuid5(_ID_NAMESPACE, origin_id + ":" + map_hash))
+    episode_id = episode_id_for(origin_id, rev)
     report.episode_map[idx] = episode_id
     if layout.episode_file(episode_id).exists():
         report.duplicate.append(episode_id)
@@ -529,28 +449,15 @@ def _import_episode(source: LeRobotSource, layout: Layout, journal: Journal,
     tasks = list(ep.get("tasks") or [])
     if not tasks and "task_index" in rows.column_names:
         tasks = [source.tasks.get(int(rows["task_index"][0].as_py()), "")]
-    meta = {
-        "episode_id": episode_id, "project_id": "local", "dataset_id": opts["dataset_id"],
-        "session_id": None, "source_id": opts["source_id"], "robot_id": None, "sim_id": None,
-        "schema_hash": schema.schema_hash, "task": tasks[0] if tasks else "",
-        "mode": opts["mode"], "split": opts["split"], "policy_id": None, "policy_hash": None,
-        "origin_id": origin_id, "revision": map_hash[:12],
-        "started_at_utc": None, "clock_id": "lerobot-timestamp",
-        "sdk_version": __version__, "status": "ready", "end_reason": "imported",
-        "outcome": outcome, "dropped_steps": 0, "ended_at_utc": None,
-        "extra": {"tasks": tasks},
-        "import": {"import_id": report.import_id, "format": "lerobot",
-                   "episode_index": idx, "data_file": rel_data, "fps": source.fps,
-                   "robot_type": source.info.get("robot_type")},
-    }
-    writer = PartWriter(layout, episode_id, schema)
-    for r in out_rows:
-        writer.add(r, 0.0)
-    info = writer.write()
-    if info is not None:
-        journal.add_part(episode_id, info)
-    write_manifest(layout, meta, writer.parts, seq_count=n, dropped=0, streams=streams)
-    atomic_write_json(layout.episode_file(episode_id), meta)
+    meta = base_meta(
+        episode_id=episode_id, origin_id=origin_id, rev=rev, schema=schema,
+        source_id=opts["source_id"], dataset_id=opts["dataset_id"],
+        task=tasks[0] if tasks else "", mode=opts["mode"], split=opts["split"],
+        outcome=outcome, extra={"tasks": tasks}, clock_id="lerobot-timestamp",
+        import_info={"import_id": report.import_id, "format": "lerobot", "episode_index": idx,
+                     "data_file": rel_data, "fps": source.fps,
+                     "robot_type": source.info.get("robot_type")})
+    write_imported_episode(layout, journal, schema, meta, out_rows, streams)
     report.ready.append(episode_id)
 
 
@@ -605,6 +512,10 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
     chosen = []
     for ep_id in wanted:
         ep = ds.episode(ep_id)
+        adm = ep.meta.get("admission") or {}
+        if adm.get("status") == "excluded":
+            report.skipped.append({"episode_id": ep_id, "reason": adm.get("reason", "EXCLUDED")})
+            continue
         chk = ds.check_episode(ep_id)
         if chk.status != "ready":
             report.skipped.append({"episode_id": ep_id, "reason": chk.status.upper(),
@@ -657,6 +568,12 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
         features["next.success"] = {"dtype": "bool", "shape": [1], "names": None}
         arrow_fields.append(pa.field("next.success", pa.bool_()))
 
+    for e, _ in tables:
+        raw = [s["stream_id"] for s in e.manifest.get("streams", []) if s["kind"] != "video"]
+        if raw:
+            raise ExportError(
+                f"episode {e.episode_id} has cameras stored as raw frames ({raw}); exporting "
+                "them to LeRobot needs video encoding, which is not supported yet")
     video_keys = sorted({s["stream_id"] for e, _ in tables
                          for s in (e.manifest or {}).get("streams", []) if s["kind"] == "video"})
     for e, _ in tables:
