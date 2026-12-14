@@ -45,6 +45,17 @@ robotdata scan ./runs
 robotdata verify ./runs
 ```
 
+### Existing LeRobot v3 datasets
+
+```bash
+robotdata scan path/to/lerobot_dataset                 # structure, field map, first steps
+robotdata import lerobot path/to/lerobot_dataset --into ./runs --action-source human
+robotdata export lerobot ./runs ./export_v3            # new folder, read back and compared
+```
+
+Importing twice creates no duplicates. Videos stay where they are and are checked by SHA-256.
+Broken episodes are reported with path, field and a suggested fix; good ones still import.
+
 ## Planned features (stage 1)
 
 - Automatic recording from app events or a motion profile, plus a Gymnasium wrapper

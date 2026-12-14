@@ -1,4 +1,6 @@
-"""Command line interface (spec §13): doctor, scan, verify. watch, sync, export: next stages."""
+"""Command line interface (spec §13): doctor, scan, verify, import, export.
+
+watch and sync come with later milestones."""
 
 from __future__ import annotations
 
@@ -58,6 +60,42 @@ def _open(path: str):
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    from robotdata_sdk.adapters.lerobot import LeRobotFormatError, LeRobotSource, is_lerobot_dir
+
+    if is_lerobot_dir(args.path):
+        try:
+            desc = LeRobotSource(args.path).describe()
+        except LeRobotFormatError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(desc, indent=2, ensure_ascii=False, default=str))
+            return 0
+        print(f"LeRobot {desc['codebase_version']} dataset at {desc['root']}")
+        print(f"  {desc['episodes_found']} episodes, {desc['total_frames']} frames, "
+              f"{desc['fps']:g} fps, robot {desc['robot_type']}")
+        print(f"  cameras: {', '.join(desc['cameras']) or 'none'}")
+        print(f"  tasks: {', '.join(desc['tasks'].values()) or 'none'}")
+        print("  field map (feature -> target):")
+        for name, f in desc["features"].items():
+            if f["maps_to"] != "default":
+                print(f"    {name:<28} {str(f['dtype']):<8} {str(f['shape']):<14} -> "
+                      f"{f['maps_to']}")
+        prev = desc.get("preview") or {}
+        if "frame_index" in prev:
+            print("  first steps of episode 0:")
+            for i, fi in enumerate(prev["frame_index"]):
+                parts = [f"t={prev['timestamp'][i]:.3f}s"]
+                for col in ("observation.state", "action"):
+                    if col in prev:
+                        v = prev[col][i]
+                        v = [round(x, 3) for x in v] if isinstance(v, list) else v
+                        parts.append(f"{col}={v}")
+                print(f"    #{fi} " + "  ".join(parts))
+        unsupported = [n for n, f in desc["features"].items() if f["maps_to"] == "unsupported"]
+        if unsupported:
+            print(f"  needs a decision: {', '.join(unsupported)} (map to 'ignore' to skip)")
+        return 0
     ds = _open(args.path)
     if ds is None:
         return 2
@@ -102,6 +140,64 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
+def _load_map(path: str | None) -> dict[str, str] | None:
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    from robotdata_sdk.adapters.lerobot import LeRobotFormatError, import_lerobot
+    from robotdata_sdk.schema import SchemaError
+
+    try:
+        rep = import_lerobot(args.src, args.into, source_id=args.source,
+                             field_map=_load_map(args.map), mode=args.mode,
+                             action_source=args.action_source, split=args.split)
+    except (LeRobotFormatError, SchemaError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        c = rep.counts
+        print(f"imported {args.src} -> {args.into} as source {rep.source_id!r}")
+        print(f"  ready {c['ready']}, duplicate {c['duplicate']}, "
+              f"incomplete {c['incomplete']}, rejected {c['rejected']}")
+        for i in rep.issues:
+            where = " ".join(f"{k}={v}" for k, v in (("path", i.path), ("field", i.field),
+                                                      ("expected", i.expected)) if v)
+            print(f"  episode {i.episode_index}: {i.code}: {i.message}  {where}")
+            if i.fix:
+                print(f"    fix: {i.fix}")
+        for w in rep.warnings:
+            print(f"  warning: episode {w.episode_index}: {w.code}: {w.message}")
+        print(f"  report: imports/{rep.import_id}.json")
+    return 1 if rep.incomplete or rep.rejected else 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    from robotdata_sdk.adapters.lerobot import ExportError, export_lerobot
+
+    try:
+        rep = export_lerobot(args.archive, args.out, episode_ids=args.episode or None,
+                             fps=args.fps, robot_type=args.robot_type,
+                             overwrite=args.overwrite)
+    except ExportError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(f"exported {len(rep.episodes)} episodes, {rep.total_frames} frames -> {args.out}")
+    print("  read back and compared: frames, actions, observations, timestamps, cameras")
+    if rep.dropped_final_observations:
+        print(f"  {rep.dropped_final_observations} final observation rows without an action "
+              "were left out (LeRobot needs an action on every frame)")
+    for sk in rep.skipped:
+        print(f"  skipped {sk['episode_id'][:8]}: {sk['reason']}")
+    print("  id table: robotdata_export.json")
+    return 0
+
+
 def cmd_todo(args: argparse.Namespace) -> int:
     print(f"robotdata {args.command}: not implemented yet (planned for a later milestone)",
           file=sys.stderr)
@@ -127,7 +223,30 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--json", action="store_true")
     v.set_defaults(func=cmd_verify)
 
-    for name in ("watch", "sync", "export"):
+    i = sub.add_parser("import", help="import a dataset into an archive")
+    i.add_argument("format", choices=["lerobot"])
+    i.add_argument("src", help="dataset folder")
+    i.add_argument("--into", required=True, help="archive folder (created if needed)")
+    i.add_argument("--source", help="source id (default: lerobot-<folder name>)")
+    i.add_argument("--map", help="JSON field map {feature: target}")
+    i.add_argument("--mode", default="demonstration")
+    i.add_argument("--action-source", default="unknown",
+                   choices=["policy", "human", "unknown"])
+    i.add_argument("--split", default="train", choices=["train", "validation", "test"])
+    i.add_argument("--json", action="store_true")
+    i.set_defaults(func=cmd_import)
+
+    e = sub.add_parser("export", help="export archive episodes to another format")
+    e.add_argument("format", choices=["lerobot"])
+    e.add_argument("archive")
+    e.add_argument("out", help="new folder to create")
+    e.add_argument("--episode", action="append", help="episode id (repeatable; default all)")
+    e.add_argument("--fps", type=float, help="required for episodes not imported from LeRobot")
+    e.add_argument("--robot-type")
+    e.add_argument("--overwrite", action="store_true")
+    e.set_defaults(func=cmd_export)
+
+    for name in ("watch", "sync"):
         t = sub.add_parser(name, help="not implemented yet")
         t.add_argument("args", nargs="*")
         t.set_defaults(func=cmd_todo)

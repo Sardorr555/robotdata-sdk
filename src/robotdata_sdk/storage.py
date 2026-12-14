@@ -245,7 +245,12 @@ def _approx_row_bytes(row: dict[str, Any]) -> int:
 
 
 def write_manifest(layout: Layout, episode: dict[str, Any], parts: list[PartInfo],
-                   seq_count: int, dropped: int) -> dict[str, Any]:
+                   seq_count: int, dropped: int,
+                   streams: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Final, checksummed list of everything that makes up the episode.
+
+    ``streams`` are external media referenced in place (e.g. imported MP4 files): each entry
+    carries its location, size and SHA-256 so a changed source is detected on verify."""
     manifest = {
         "manifest_version": 1,
         "episode_id": episode["episode_id"],
@@ -257,6 +262,7 @@ def write_manifest(layout: Layout, episode: dict[str, Any], parts: list[PartInfo
         "steps": {"seq_count": seq_count, "dropped": dropped,
                   "rows": sum(p.rows for p in parts)},
         "parts": [p.to_dict() for p in sorted(parts, key=lambda p: (p.stream_id, p.part_no))],
+        "streams": sorted(streams or [], key=lambda s: s["stream_id"]),
     }
     data = canonical_json(manifest)
     atomic_write_bytes(layout.manifest_file(episode["episode_id"]), data)

@@ -73,6 +73,13 @@ class Episode:
         return self.dataset.check_episode(self.episode_id)
 
 
+def _order(ep: Episode) -> tuple:
+    """Recording time first; imported episodes keep their order in the source dataset."""
+    imp = ep.meta.get("import") or {}
+    return (ep.meta.get("started_at_utc") or "", imp.get("import_id") or "",
+            imp.get("episode_index", -1), ep.episode_id)
+
+
 class Dataset:
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -97,7 +104,7 @@ class Dataset:
             ep = Episode(self, ep_id)
             if all(ep.meta.get(k) == v for k, v in filters.items()):
                 out.append(ep)
-        return sorted(out, key=lambda e: (e.meta.get("started_at_utc") or "", e.episode_id))
+        return sorted(out, key=_order)
 
     def episode(self, episode_id: str) -> Episode:
         if not self.layout.episode_file(episode_id).exists():
@@ -144,6 +151,16 @@ class Dataset:
                                         p["path"]))
             covered += p["rows"]
         chk.rows = covered
+        for st in manifest.get("streams", []):
+            src = Path(st["uri"])
+            if not src.is_absolute():
+                src = self.root / src
+            if not src.exists():
+                chk.issues.append(Issue("MISSING_PART", f"{st['kind']} {st['stream_id']} is "
+                                        "missing", str(src)))
+            elif src.stat().st_size != st["bytes"] or sha256_file(src) != st["sha256"]:
+                chk.issues.append(Issue("HASH_MISMATCH", f"{st['kind']} {st['stream_id']} "
+                                        "changed since import", str(src)))
         if not chk.issues and covered + chk.dropped != chk.seq_count:
             chk.issues.append(Issue("MISSING_PART",
                                     f"{chk.seq_count} seq issued, {covered} stored, "

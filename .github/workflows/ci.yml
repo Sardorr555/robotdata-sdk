@@ -32,3 +32,17 @@ jobs:
       - run: pip install "pyarrow==14.0.2" "numpy==1.26.4" "gymnasium==1.0.0" pytest
       - run: pip install --no-deps -e .
       - run: pytest -q
+
+  lerobot-reference:
+    # Reads our LeRobot export back with LeRobot itself (spec §04: LeRobot 0.7.1, Python 3.12).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --extra-index-url https://download.pytorch.org/whl/cpu "lerobot[dataset]==0.7.1" pytest gymnasium
+      - run: pip install --no-deps -e .
+      - run: pytest -q tests/test_lerobot.py
+        env:
+          HF_HUB_OFFLINE: "1"
