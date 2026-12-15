@@ -10,6 +10,7 @@ Thread model: one thread calls the episode/step methods; the writer is internal.
 
 from __future__ import annotations
 
+import os
 import queue
 import shutil
 import threading
@@ -46,6 +47,9 @@ class _OpenEpisode:
     start_ns: int
     next_seq: int = 0
     dropped: int = 0
+    t_offset_ns: int = 0                     # caller's clock -> this episode's clock
+    losses: list[dict[str, Any]] = field(default_factory=list)
+    loss_open: dict[str, Any] | None = None
 
 
 @dataclass
@@ -57,7 +61,10 @@ class RecorderStatus:
     queued: int
     open_episode: str | None
     disk_free_bytes: int
+    storage_used_fraction: float = 0.0
+    accepting: bool = True
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 class Recorder:
@@ -66,7 +73,9 @@ class Recorder:
     def __init__(self, root: str | Path, source: str, schema: SourceSchema | str | Path | None,
                  *, max_queue: int = DEFAULT_MAX_QUEUE, project_id: str = "local",
                  dataset_id: str = "default", session_id: str | None = None,
-                 robot_id: str | None = None, sim_id: str | None = None):
+                 robot_id: str | None = None, sim_id: str | None = None,
+                 quota_bytes: int | None = None, quota_warn: float = 0.80,
+                 quota_stop: float = 0.95):
         self.layout = Layout(root)
         self.layout.init()
         self.source_id = source
@@ -91,6 +100,17 @@ class Recorder:
         self._durable_rows = 0
         self._durable_parts = 0
         self._errors: list[str] = []
+        self._warnings: list[str] = []
+        # Storage quota (spec §09): warn at 80 %, stop taking frames at 95 % (the rest is the
+        # reserve for the journal and manifests), resume in a new episode once space is back.
+        self.quota_bytes = quota_bytes
+        self.quota_warn = quota_warn
+        self.quota_stop = quota_stop
+        self._used_bytes = _archive_bytes(self.layout.root) if quota_bytes else 0
+        self._level = 0.0
+        self._level_at = -1.0
+        self._quota_warned = False
+        self._last_start: dict[str, Any] | None = None
         self._episode: _OpenEpisode | None = None
         self._closed = False
         self._writer = threading.Thread(target=self._run_writer, name="robotdata-writer",
@@ -120,6 +140,15 @@ class Recorder:
 
         return RecordingWrapper(env, self, task=task, mode=mode, policy_id=policy_id,
                                 success_key=success_key, split=split)
+
+    def attach(self, profile: Any = None, *, task: str, mode: str = "demonstration",
+               **episode_kwargs: Any) -> Any:
+        """Record a continuous stream without task events: episodes open and close by the
+        motion profile (default) or as 60 s technical segments (spec §07)."""
+        from robotdata_sdk.auto import AutoRecorder, MotionProfile
+
+        return AutoRecorder(self, profile or MotionProfile(), task=task, mode=mode,
+                            **episode_kwargs)
 
     def __enter__(self) -> Recorder:
         return self
@@ -174,6 +203,10 @@ class Recorder:
             "extra": extra or {},
         }
         self._episode = _OpenEpisode(meta=meta, start_ns=monotonic_ns())
+        self._last_start = {"task": task, "mode": mode, "split": split, "policy_id": policy_id,
+                            "policy_hash": policy_hash, "extra": extra}
+        if origin_id and origin_id.startswith("session:"):  # segments keep their group
+            self._last_start["origin_id"] = origin_id
         self._q.put(("start", dict(meta)))
         return ep_id
 
@@ -188,6 +221,21 @@ class Recorder:
             raise RuntimeError("no open episode; call start_episode() first")
         if t_ns is None:
             t_ns = monotonic_ns() - ep.start_ns
+        else:
+            t_ns = int(t_ns) - ep.t_offset_ns
+        level = self._storage_level()
+        if level >= self.quota_stop:
+            return self._quota_drop(ep, t_ns, level)
+        if ep.loss_open is not None:
+            ep = self._quota_resume(ep, t_ns)
+            t_ns = 0
+        if level >= self.quota_warn and not self._quota_warned:
+            self._quota_warned = True
+            msg = f"QUOTA_WARNING: storage {level:.0%} full (stops at {self.quota_stop:.0%})"
+            self._warnings.append(msg)
+            warnings.warn(msg, ResourceWarning, stacklevel=2)
+        elif level < self.quota_warn:
+            self._quota_warned = False
         # Validate and copy first: a malformed step raises SchemaError and consumes no seq.
         row = self.schema.coerce_step(step)
         seq = ep.next_seq
@@ -207,6 +255,51 @@ class Recorder:
     def log(self, step: dict[str, Any], t_ns: int | None = None) -> LogResult:
         return self.try_log(step, t_ns)
 
+    # -- storage quota -------------------------------------------------------
+    def _storage_level(self) -> float:
+        """Fraction of storage in use: the archive quota and the disk, re-read every 0.25 s."""
+        now = time.monotonic()
+        if now - self._level_at >= 0.25:
+            du = shutil.disk_usage(self.layout.root)
+            level = (du.total - du.free) / du.total if du.total else 0.0
+            if self.quota_bytes:
+                level = max(level, self._used_bytes / self.quota_bytes)
+            self._level, self._level_at = level, now
+        return self._level
+
+    def _quota_drop(self, ep: _OpenEpisode, t_ns: int, level: float) -> LogResult:
+        if ep.loss_open is None:
+            ep.loss_open = {"from_ns": int(t_ns), "reason": "QUOTA_EXCEEDED", "dropped": 0,
+                            "level": round(level, 4)}
+            msg = (f"QUOTA_EXCEEDED: storage {level:.0%} full; new frames are dropped and the "
+                   "loss interval is recorded")
+            self._warnings.append(msg)
+            warnings.warn(msg, ResourceWarning, stacklevel=3)
+        ep.next_seq += 1  # the lost step keeps its place: the gap is visible
+        ep.dropped += 1
+        ep.loss_open["dropped"] += 1
+        self._dropped += 1
+        return "dropped"
+
+    def _quota_resume(self, ep: _OpenEpisode, t_ns: int) -> _OpenEpisode:
+        """Space is back: close the loss interval, end this episode, continue in a new one."""
+        ep.loss_open["to_ns"] = int(t_ns)
+        ep.losses.append(ep.loss_open)
+        ep.loss_open = None
+        args = dict(self._last_start or {})
+        self.end_episode(outcome="unknown", end_reason="quota_exceeded")
+        self.start_episode(args.pop("task"), **args)
+        new = self._episode
+        new.t_offset_ns = ep.t_offset_ns + int(t_ns)
+        new.start_ns = monotonic_ns()
+        return new
+
+    def quota_status(self) -> dict[str, Any]:
+        level = self._storage_level()
+        return {"used_fraction": level, "warn_at": self.quota_warn, "stop_at": self.quota_stop,
+                "accepting": level < self.quota_stop, "archive_bytes": self._used_bytes,
+                "quota_bytes": self.quota_bytes}
+
     def end_episode(self, outcome: str = "unknown", end_reason: str = "ended") -> str | None:
         if self._episode is None:
             return None
@@ -214,7 +307,12 @@ class Recorder:
             raise ValueError(f"outcome must be one of {OUTCOMES}")
         ep = self._episode
         self._episode = None
-        self._q.put(("end", ep.meta["episode_id"], outcome, end_reason, ep.next_seq, ep.dropped))
+        if ep.loss_open is not None:  # ended while storage was still full
+            ep.loss_open["to_ns"] = None
+            ep.losses.append(ep.loss_open)
+            ep.loss_open = None
+        self._q.put(("end", ep.meta["episode_id"], outcome, end_reason, ep.next_seq, ep.dropped,
+                     ep.losses))
         return ep.meta["episode_id"]
 
     def _episode_open(self) -> bool:
@@ -230,7 +328,10 @@ class Recorder:
             queued=self._pending,
             open_episode=self._episode.meta["episode_id"] if self._episode else None,
             disk_free_bytes=shutil.disk_usage(self.layout.root).free,
+            storage_used_fraction=self._storage_level(),
+            accepting=self._storage_level() < self.quota_stop,
             errors=list(self._errors),
+            warnings=list(self._warnings),
         )
 
     def flush(self, timeout: float | None = 10.0) -> int:
@@ -271,6 +372,8 @@ class Recorder:
                 self._journal.add_part(ep_id, info)
                 self._durable_parts += 1
                 self._durable_rows += info.rows
+                self._used_bytes += info.bytes
+                self._level_at = -1.0  # re-check the quota on the next try_log
 
         while True:
             try:
@@ -293,11 +396,12 @@ class Recorder:
                     with self._pending_lock:
                         self._pending -= 1
                 elif msg[0] == "end":
-                    _, ep_id, outcome, end_reason, seq_count, dropped = msg
+                    _, ep_id, outcome, end_reason, seq_count, dropped, losses = msg
                     write_part(ep_id)
                     meta = metas.pop(ep_id)
                     meta.update(status="ready", outcome=outcome, end_reason=end_reason,
-                                ended_at_utc=utc_now_iso(), dropped_steps=dropped)
+                                ended_at_utc=utc_now_iso(), dropped_steps=dropped,
+                                loss_intervals=losses)
                     write_manifest(self.layout, meta, writers.pop(ep_id).parts, seq_count,
                                    dropped)
                     atomic_write_json(self.layout.episode_file(ep_id), meta)
@@ -322,6 +426,17 @@ class Recorder:
                     return
                 if msg is not None and msg[0] == "flush":
                     msg[1].set()
+
+
+def _archive_bytes(root: Path) -> int:
+    total = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total
 
 
 def recover_incomplete(layout: Layout, source_id: str | None = None) -> list[str]:

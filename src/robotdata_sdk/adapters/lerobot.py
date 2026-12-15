@@ -542,11 +542,11 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
         raise ExportError("no exportable episodes")
     # LeRobot has no per-frame target mask: exporting a partial correction would silently turn
     # the policy's context into a demonstration (spec §14).
-    from robotdata_sdk.quality import intervention_rows
+    from robotdata_sdk.quality import AUTONOMOUS_MODES, intervention_rows
 
-    masked = [e.episode_id for e in chosen
-              if intervention_rows(e.read(columns=["intervention", "action_source"]),
-                                   e.meta).any()]
+    masked = [e.episode_id for e in chosen if e.meta.get("mode") in AUTONOMOUS_MODES
+              and intervention_rows(e.read(columns=["intervention", "action_source"]),
+                                    e.meta).any()]
     if masked:
         raise ExportError(f"{len(masked)} episode(s) contain operator corrections whose action "
                           "mask LeRobot v3 cannot hold; export them to a mask-aware trainer "

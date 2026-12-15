@@ -300,7 +300,10 @@ def _evaluate_one(ds: Dataset, ep: Episode, rule: Rule, schema_hash: str | None,
     actions = table["action_sent"].to_pylist()
     if not actions or all(a is None for a in actions) or any(a is None for a in actions[:-1]):
         hard.append("MISSING_ACTION")
-    corrections = bool(intervention_rows(table, meta).any()) if table.num_rows else False
+    # A correction is an operator taking over from the policy; in a demonstration every
+    # action is already the human's, so the whole demonstration stays the target.
+    corrections = (meta.get("mode") in AUTONOMOUS_MODES and table.num_rows > 0
+                   and bool(intervention_rows(table, meta).any()))
     if corrections:
         adm.mask_kind = "human_corrections"
 
@@ -319,6 +322,9 @@ def _evaluate_one(ds: Dataset, ep: Episode, rule: Rule, schema_hash: str | None,
             soft.append("FAILED_ATTEMPT")
     elif meta.get("outcome") in ("failure", "cancelled") and not rule.accept_failures:
         soft.append("FAILED_ATTEMPT")
+
+    if meta.get("end_reason") == "segment":
+        soft.append("TECHNICAL_SEGMENT")  # a 60 s cut says nothing about the task (spec §07)
 
     manual = last_decision(ds, ep.episode_id)
     adm.reasons = hard + soft

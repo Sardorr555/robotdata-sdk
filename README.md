@@ -39,6 +39,22 @@ rec.end_episode(outcome="success")
 rec.close()
 ```
 
+No task events in your app? Let the motion profile cut episodes (start at |ω| > 0.05 rad/s for
+200 ms with 1 s of pre-roll, stop after 3 s below 0.02 rad/s), or cut 60 s technical segments:
+
+```python
+from robotdata_sdk.auto import MotionProfile, SegmentProfile
+
+auto = rec.attach(MotionProfile(), task="wipe", mode="demonstration")
+for t_ns, step in robot_stream():        # step as for try_log, t_ns from a monotonic clock
+    auto.sample(step, t_ns)
+auto.close()
+```
+
+`Recorder.local(..., quota_bytes=50 * 2**30)` warns at 80 % of the quota (or of the disk), stops
+taking frames at 95 % with the loss interval written into the episode, and continues in a new
+episode once space is back.
+
 ```bash
 robotdata doctor
 robotdata scan ./runs

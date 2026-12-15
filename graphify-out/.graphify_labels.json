@@ -1,1 +1,12 @@
-{"0": "Dataset API, admission rules and decisions", "1": "Shared import machinery (field maps, ids, reports)", "2": "Local storage: layout, parts, manifests", "3": "Recorder and Gymnasium wrapper", "4": "Command line interface", "5": "M2 acceptance tests (C05-C07, C10)", "6": "CI workflow", "7": "LeRobot v3 export", "8": "LeRobot v3 reader", "9": "Recorder acceptance tests (C01, C02, C08)", "10": "LeRobot import/export tests", "11": "Snapshot verification and diff", "12": "Training runs and journal", "13": "HDF5 importer tests", "14": "Batches and epoch views", "15": "Publishing and epoch order", "16": "Sample index and reader", "17": "Gymnasium wrapper tests", "18": "C03 acceptance test", "19": "Interventions and target masks", "20": "Journal accounting and rollback", "21": "Manual decision tests", "22": "RLDS fixture generator", "23": "Examples and LeRobot fixture generator", "24": "Adapters package", "25": "Arrow type mapping", "26": "Project root", "27": "Tests package"}
+{
+  "4": "Command line interface",
+  "5": "M2 acceptance tests (C05-C07, C10)",
+  "6": "CI workflow",
+  "9": "Recorder acceptance tests (C01, C02, C08)",
+  "11": "Snapshot verification and diff",
+  "13": "HDF5 importer tests",
+  "17": "Gymnasium wrapper tests",
+  "24": "Adapters package",
+  "26": "Project root",
+  "27": "Tests package"
+}

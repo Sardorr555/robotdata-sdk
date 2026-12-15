@@ -481,3 +481,9 @@ def test_cli_review_publish_snapshots(tmp_path, capsys):
     assert "+1 / -0" in capsys.readouterr().out
     assert main(["snapshots", str(tmp_path), "--history"]) == 0
     assert capsys.readouterr().out.count("snap-") >= 4
+
+
+def test_flags_in_a_demonstration_keep_all_targets(tmp_path):
+    ep_id = record(tmp_path, mode="demonstration", steps=6, human=range(2, 4))[0]
+    adm = Dataset.open(tmp_path).admissions()[ep_id]
+    assert adm.decision == "eligible" and adm.mask_kind == "actions"

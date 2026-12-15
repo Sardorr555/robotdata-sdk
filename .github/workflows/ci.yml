@@ -60,3 +60,20 @@ jobs:
       - run: pytest -q tests/test_rlds.py tests/test_c03.py
         env:
           TF_CPP_MIN_LOG_LEVEL: "3"
+
+  c01-offline-wheel:
+    # C01: install the wheel from local files only, cut the network, record, move, verify.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip wheel . --no-deps -w wheelhouse
+          pip download numpy pyarrow -d wheelhouse --only-binary=:all:
+      - run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install --no-index --find-links wheelhouse robotdata-sdk
+      - name: Run C01 inside a network namespace without network
+        run: sudo unshare --net -- /tmp/clean/bin/python scripts/c01_offline.py /tmp/c01
