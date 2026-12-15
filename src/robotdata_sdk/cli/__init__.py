@@ -1,7 +1,7 @@
 """Command line interface (spec §13): doctor, scan, verify, import, export, review, decide,
-publish, snapshots, diff, revert.
+publish, snapshots, diff, revert, sync.
 
-watch and sync come with later milestones."""
+watch comes with a later milestone."""
 
 from __future__ import annotations
 
@@ -365,6 +365,55 @@ def cmd_revert(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Send durable parts to a Team server (explicit opt-in; Community never needs it)."""
+    import os
+    import threading
+
+    from robotdata_sdk.sync import SyncClient, SyncConflict
+
+    key = os.environ.get(args.key_env) if args.key_env else None
+    if args.key_file:
+        key = Path(args.key_file).read_text().strip()
+    if not key:
+        print(f"error: no key (set ${args.key_env} or pass --key-file)", file=sys.stderr)
+        return 2
+    try:
+        client = SyncClient(args.path, args.server, key, args.dataset, source=args.source,
+                            allow_insecure=args.insecure)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    def show(rep) -> None:
+        line = (f"sent {rep.parts_sent} parts, {len(rep.episodes_done)} episodes complete, "
+                f"{len(rep.pending)} pending")
+        if rep.conflicts:
+            line += f", {len(rep.conflicts)} stopped on conflict: " + ", ".join(
+                f"{k[:8]} {v}" for k, v in rep.conflicts.items())
+        if rep.transient:
+            line += f"; server unreachable ({rep.transient}), retry in {rep.retry_in_s:.0f} s"
+        print(line, flush=True)
+
+    try:
+        if args.once:
+            client.heartbeat()
+            rep = client.run_once()
+            show(rep)
+            return 1 if rep.conflicts or rep.transient else 0
+        stop = threading.Event()
+        try:
+            client.run(stop, on_report=show)
+        except KeyboardInterrupt:
+            stop.set()
+        return 0
+    except SyncConflict as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    finally:
+        client.close()
+
+
 def cmd_todo(args: argparse.Namespace) -> int:
     print(f"robotdata {args.command}: not implemented yet (planned for a later milestone)",
           file=sys.stderr)
@@ -455,7 +504,19 @@ def build_parser() -> argparse.ArgumentParser:
     rv.add_argument("--reason", required=True)
     rv.set_defaults(func=cmd_revert)
 
-    for name in ("watch", "sync"):
+    sy = sub.add_parser("sync", help="send durable parts to a Team server (opt-in)")
+    sy.add_argument("path")
+    sy.add_argument("--server", required=True, help="https://team.example.com")
+    sy.add_argument("--dataset", required=True, help="server dataset id")
+    sy.add_argument("--key-env", default="ROBOTDATA_KEY",
+                    help="environment variable holding the source key (default ROBOTDATA_KEY)")
+    sy.add_argument("--key-file", help="file holding the source key")
+    sy.add_argument("--source", help="only episodes of this local source id")
+    sy.add_argument("--once", action="store_true", help="one pass, then exit")
+    sy.add_argument("--insecure", action="store_true", help="allow http:// to a remote host")
+    sy.set_defaults(func=cmd_sync)
+
+    for name in ("watch",):
         t = sub.add_parser(name, help="not implemented yet")
         t.add_argument("args", nargs="*")
         t.set_defaults(func=cmd_todo)

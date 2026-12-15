@@ -22,7 +22,7 @@ Status of the open SDK against the stage-1 spec. Paid platform work lives in `ro
 | 13 | Loader: `fixed` and `follow_latest`, deterministic order, DataLoader workers, resume | §14 | done |
 | 14 | Training journal: included / read / used, micro-batches, cancelled steps, checkpoints, rollback; MASK_UNSUPPORTED on export | §14 | done |
 | 15 | Local Rerun viewer | §04 | M2 |
-| 16 | Sync client to the Team API | §16 | M3 |
+| 16 | Sync client to the Team API (`robotdata sync`), protocol in `docs/protocol.md` | §09, §16 | done |
 
 ## Acceptance tests covered so far
 

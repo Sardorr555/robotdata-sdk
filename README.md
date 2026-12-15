@@ -133,6 +133,18 @@ robotdata snapshots ./runs --history
 | `docs/` | Documentation |
 | `tests/` | Tests |
 
+### Send to a Team server (optional)
+
+Nothing leaves the machine unless you run sync. The source key comes from the Team web app:
+
+```bash
+export ROBOTDATA_KEY=rdk_src_...
+robotdata sync ./runs --server https://team.example.com --dataset <dataset-id>
+```
+
+Parts are confirmed by the server before they count as sent; retries wait 1–60 s; after a
+restart only missing parts are sent. See [docs/protocol.md](docs/protocol.md).
+
 ## Knowledge graph (Graphify)
 
 `graphify-out/` holds a [Graphify](https://pypi.org/project/graphifyy/) graph of the code

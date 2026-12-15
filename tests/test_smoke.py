@@ -7,4 +7,4 @@ def test_version():
 
 
 def test_cli_unimplemented_commands_say_so():
-    assert main(["sync"]) == 2
+    assert main(["watch"]) == 2
