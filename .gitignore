@@ -18,3 +18,12 @@ Thumbs.db
 # local recordings and caches
 runs/
 *.rrd
+
+# graphify: keep the graph, report and community names; local caches stay out
+graphify-out/cache/
+graphify-out/manifest.json
+graphify-out/.graphify_root
+graphify-out/.graphify_build.json
+graphify-out/.graphify_partition_cache.json
+graphify-out/.graphify_analysis.json
+graphify-out/20*/

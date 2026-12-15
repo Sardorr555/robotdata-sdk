@@ -117,6 +117,23 @@ robotdata snapshots ./runs --history
 | `docs/` | Documentation |
 | `tests/` | Tests |
 
+## Knowledge graph (Graphify)
+
+`graphify-out/` holds a [Graphify](https://pypi.org/project/graphifyy/) graph of the code
+(`graph.html` to browse, `GRAPH_REPORT.md` for the overview). The project-scoped skill for
+Claude Code and other agents is in `.claude/` and `.agents/`; `CLAUDE.md` tells assistants to
+query the graph before grepping.
+
+```bash
+uv tool install graphifyy        # once per machine; the hooks in .claude/settings.json call it
+graphify update .                # after code changes: AST only, offline, no API cost
+graphify query "how does follow_latest pick a snapshot"
+graphify callers export_lerobot
+```
+
+The committed graph covers code only (`graphify extract . --code-only`). Run `/graphify .` in
+your assistant to add the docs (README, roadmap) as concepts.
+
 ## Development
 
 ```bash
