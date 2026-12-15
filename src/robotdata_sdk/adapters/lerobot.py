@@ -467,6 +467,12 @@ def _import_episode(source: LeRobotSource, layout: Layout, journal: Journal,
 class ExportError(RuntimeError):
     """Export would lose required data, or the written dataset does not read back equal."""
 
+    def __init__(self, message: str, code: str = "EXPORT_FAILED",
+                 episodes: list[str] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.episodes = episodes or []
+
 
 @dataclass
 class ExportReport:
@@ -490,8 +496,9 @@ def _hf_type(spec: FieldSpec) -> tuple[pa.DataType, list[int]]:
 
 
 def export_lerobot(archive: str | Path, out: str | Path, *,
-                   episode_ids: Iterable[str] | None = None, fps: float | None = None,
-                   robot_type: str | None = None, overwrite: bool = False) -> ExportReport:
+                   episode_ids: Iterable[str] | None = None, snapshot: str | None = None,
+                   fps: float | None = None, robot_type: str | None = None,
+                   overwrite: bool = False) -> ExportReport:
     """Write a new LeRobot v3 folder from archive episodes, then read it back and compare.
 
     The source archive is never modified. A final observation-only row (no action, as the
@@ -507,8 +514,17 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
             raise ExportError(f"{out} already exists")
         shutil.rmtree(out)
     report = ExportReport(out=str(out))
-    wanted = list(episode_ids) if episode_ids is not None else [e.episode_id
-                                                                for e in ds.episodes()]
+    if snapshot is not None:
+        snap = ds.snapshot(snapshot)
+        partial = [r for r in snap.rows_for("train")
+                   if (r["from_ns"], r["to_ns"]) != (0, _episode_end(ds, r["episode_id"]))]
+        if partial:
+            raise ExportError("LeRobot v3 holds whole episodes only; the snapshot has partial "
+                              "ranges", "RANGE_UNSUPPORTED", [r["episode_id"] for r in partial])
+        wanted = [r["episode_id"] for r in snap.rows_for("train")]
+    else:
+        wanted = list(episode_ids) if episode_ids is not None else [e.episode_id
+                                                                    for e in ds.episodes()]
     chosen = []
     for ep_id in wanted:
         ep = ds.episode(ep_id)
@@ -524,6 +540,17 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
         chosen.append(ep)
     if not chosen:
         raise ExportError("no exportable episodes")
+    # LeRobot has no per-frame target mask: exporting a partial correction would silently turn
+    # the policy's context into a demonstration (spec §14).
+    from robotdata_sdk.quality import intervention_rows
+
+    masked = [e.episode_id for e in chosen
+              if intervention_rows(e.read(columns=["intervention", "action_source"]),
+                                   e.meta).any()]
+    if masked:
+        raise ExportError(f"{len(masked)} episode(s) contain operator corrections whose action "
+                          "mask LeRobot v3 cannot hold; export them to a mask-aware trainer "
+                          "or select other episodes", "MASK_UNSUPPORTED", masked)
     hashes = {e.meta["schema_hash"] for e in chosen}
     if len(hashes) > 1:
         raise ExportError("episodes use different schemas; export one schema at a time "
@@ -688,6 +715,11 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
 
     _verify_export(out, tables, report, obs_names, schema, video_keys)
     return report
+
+
+def _episode_end(ds: Any, episode_id: str) -> int:
+    t = ds.episode(episode_id).read(columns=["t_ns"])["t_ns"].to_pylist()
+    return t[-1] + 1 if t else 0
 
 
 def _import_record(ds: Any, ep: Any) -> dict[str, Any] | None:

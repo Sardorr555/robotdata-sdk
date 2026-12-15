@@ -76,6 +76,34 @@ Broken episodes are reported with path, field and a suggested fix; good ones sti
 - PyTorch loader and a training journal (included → read → used on a confirmed optimizer step)
 - CLI: `doctor`, `scan`, `watch`, `verify`, `sync`, `export`
 
+### Train on a growing dataset
+
+```python
+from robotdata_sdk import Dataset
+
+ds = Dataset.open("./runs")
+with ds.training_run("experiment-7", mode="follow_latest", seed=42) as run:
+    for epoch in range(5):
+        view = run.begin_epoch(epoch)           # pins one snapshot for the epoch
+        for batch in view.torch_loader(batch_size=32, num_workers=2):
+            loss = (criterion(model(batch.observation["state"]), batch.action)
+                    * batch.mask).mean()        # mask: only real training targets
+            step(loss)
+            run.report(batch.ids)               # confirms an optimizer step
+        run.end_epoch(epoch, checkpoint="ckpt.pt")
+```
+
+```bash
+robotdata review ./runs        # eligible / review / excluded, with reason codes
+robotdata decide ./runs 3f2a accept --reason "checked the video"
+robotdata publish ./runs       # new snapshot if anything changed
+robotdata snapshots ./runs --history
+```
+
+`fixed` keeps one snapshot for the whole run. Micro-batches are passed as
+`run.report(ids, {"optimizer_step": False})`, a cancelled step as `{"skipped": True}`.
+`ds.training_run(..., resume=True)` continues an interrupted epoch on the same snapshot and order.
+
 ## Layout
 
 | Path | Contents |

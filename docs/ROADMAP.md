@@ -17,10 +17,10 @@ Status of the open SDK against the stage-1 spec. Paid platform work lives in `ro
 | 9c | Importer: RLDS via TFDS (no invented last action, terminated vs truncated, invalid excluded) | §10 | done |
 | 9d | Importing camera frames from RLDS / exporting raw HDF5 frames to LeRobot (needs video encoding) | §10 | with part 7 |
 | 10 | Export to LeRobot v3, read back and compared; verified with LeRobot 0.7.1 itself | §10 | done |
-| 11 | Quality rules and reason codes, intervention masks, manual decisions | §11 | M2 |
-| 12 | Immutable snapshots, canonical composition hash, diff, `latest` pointer | §12 | M2 |
-| 13 | PyTorch loader: `fixed` and `follow_latest`, resumable sampler | §14 | M2 |
-| 14 | Training journal: included / read / used on confirmed optimizer step | §14 | M2 |
+| 11 | Admission rule v1 with reason codes, intervention intervals and target masks, manual decisions, revocation | §11 | done |
+| 12 | Immutable snapshots, canonical composition hash, split pinning per origin, atomic `latest`, diff, revert | §12 | done |
+| 13 | Loader: `fixed` and `follow_latest`, deterministic order, DataLoader workers, resume | §14 | done |
+| 14 | Training journal: included / read / used, micro-batches, cancelled steps, checkpoints, rollback; MASK_UNSUPPORTED on export | §14 | done |
 | 15 | Local Rerun viewer | §04 | M2 |
 | 16 | Sync client to the Team API | §16 | M3 |
 
@@ -34,5 +34,10 @@ Status of the open SDK against the stage-1 spec. Paid platform work lives in `ro
 | C04 (part) | Changed part file or source video is detected and quarantined | `tests/test_recorder.py`, `tests/test_lerobot.py` |
 | C08 (part) | Queue overflow: losses equal the drop counter; process crash keeps durable parts, episode marked incomplete | `tests/test_recorder.py` |
 | §20 (part) | `try_log` p99 ≤ 2 ms for a small packet | `tests/test_recorder.py` |
+
+| C05 | 100 attempts, 10 added at position 40 (1 failure, 1 damaged): catalogue 110, current pass 100, next 108, fixed 100/100 | `tests/test_m2.py` |
+| C06 | 0 vs 2 DataLoader workers (fork and spawn) give the same batches, no duplicates; resume after 40 confirmed gives the same 60 ids in order, also with a newer snapshot | `tests/test_m2.py` |
+| C07 | Test fragment under a new id, another schema, an attempt without an end: all excluded with reasons, working version kept | `tests/test_m2.py` |
+| C10 | Two micro-batches + step, cancelled step, correction mask, export blocked with MASK_UNSUPPORTED | `tests/test_m2.py` |
 
 Still missing for C01: install from a local wheel with the network off. C08: jitter and 1 s / 4 s pauses (needs part 6).

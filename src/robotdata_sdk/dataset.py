@@ -91,6 +91,75 @@ class Dataset:
     def open(cls, path: str | Path) -> Dataset:
         return cls(path)
 
+    dataset_id = "default"
+
+    # -- quality (spec §11) --------------------------------------------------
+    @property
+    def rule(self):
+        from robotdata_sdk.quality import load_rule
+
+        return load_rule(self.root)
+
+    def set_rule(self, rule) -> None:
+        from robotdata_sdk.quality import save_rule
+
+        save_rule(self.root, rule)
+
+    def admissions(self, schema_hash: str | None = None) -> dict:
+        """Decision per episode (eligible / review / excluded) with reason codes."""
+        from robotdata_sdk.quality import evaluate
+        from robotdata_sdk.snapshots import latest
+
+        if schema_hash is None:
+            cur = latest(self)
+            schema_hash = cur.schema_hash if cur else None
+        return evaluate(self, schema_hash=schema_hash)
+
+    def decide(self, episode_id: str, decision: str, reason: str, **kw):
+        from robotdata_sdk.quality import decide
+
+        return decide(self, episode_id, decision, reason, **kw)
+
+    def revoke(self, episode_id: str, reason: str, **kw) -> None:
+        from robotdata_sdk.quality import revoke
+
+        revoke(self, episode_id, reason, **kw)
+
+    # -- snapshots (spec §12) ------------------------------------------------
+    def publish(self, **kw):
+        from robotdata_sdk.snapshots import publish
+
+        return publish(self, **kw)
+
+    def snapshot(self, snapshot_id: str | None = None):
+        """A snapshot by id, or the current latest (None if nothing is published yet)."""
+        from robotdata_sdk.snapshots import latest, load
+
+        return load(self, snapshot_id) if snapshot_id else latest(self)
+
+    def snapshots(self) -> list:
+        from robotdata_sdk.snapshots import list_snapshots
+
+        return list_snapshots(self)
+
+    def diff(self, a: str | None, b: str) -> dict:
+        from robotdata_sdk.snapshots import diff, load
+
+        return diff(load(self, a) if a else None, load(self, b))
+
+    def revert(self, snapshot_id: str, reason: str, **kw):
+        from robotdata_sdk.snapshots import revert
+
+        return revert(self, snapshot_id, reason, **kw)
+
+    # -- training (spec §14) -------------------------------------------------
+    def training_run(self, run_id: str, mode: str = "fixed", *, seed: int = 0,
+                     snapshot: str | None = None, resume: bool = False, **kw):
+        from robotdata_sdk.training import TrainingRun
+
+        return TrainingRun(self, run_id, mode=mode, seed=seed, snapshot_id=snapshot,
+                           resume=resume, **kw)
+
     def __len__(self) -> int:
         return len(self.layout.episode_ids())
 

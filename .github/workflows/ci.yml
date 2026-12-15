@@ -34,7 +34,8 @@ jobs:
       - run: pytest -q
 
   lerobot-reference:
-    # Reads our LeRobot export back with LeRobot itself (spec §04: LeRobot 0.7.1, Python 3.12).
+    # Reads our LeRobot export back with LeRobot itself (spec §04: LeRobot 0.7.1, Python 3.12);
+    # torch is installed here, so the DataLoader worker tests (C06) run in this job.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +44,7 @@ jobs:
           python-version: "3.12"
       - run: pip install --extra-index-url https://download.pytorch.org/whl/cpu "lerobot[dataset]==0.7.1" pytest gymnasium
       - run: pip install --no-deps -e .
-      - run: pytest -q tests/test_lerobot.py
+      - run: pytest -q tests/test_lerobot.py tests/test_m2.py
         env:
           HF_HUB_OFFLINE: "1"
 

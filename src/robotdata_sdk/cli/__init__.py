@@ -1,4 +1,5 @@
-"""Command line interface (spec §13): doctor, scan, verify, import, export.
+"""Command line interface (spec §13): doctor, scan, verify, import, export, review, decide,
+publish, snapshots, diff, revert.
 
 watch and sync come with later milestones."""
 
@@ -237,10 +238,12 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     try:
         rep = export_lerobot(args.archive, args.out, episode_ids=args.episode or None,
-                             fps=args.fps, robot_type=args.robot_type,
-                             overwrite=args.overwrite)
+                             snapshot=args.snapshot, fps=args.fps,
+                             robot_type=args.robot_type, overwrite=args.overwrite)
     except ExportError as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error [{e.code}]: {e}", file=sys.stderr)
+        for ep in e.episodes:
+            print(f"  {ep}", file=sys.stderr)
         return 2
     print(f"exported {len(rep.episodes)} episodes, {rep.total_frames} frames -> {args.out}")
     print("  read back and compared: frames, actions, observations, timestamps, cameras")
@@ -250,6 +253,115 @@ def cmd_export(args: argparse.Namespace) -> int:
     for sk in rep.skipped:
         print(f"  skipped {sk['episode_id'][:8]}: {sk['reason']}")
     print("  id table: robotdata_export.json")
+    return 0
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    ds = _open(args.path)
+    if ds is None:
+        return 2
+    adm = ds.admissions()
+    rows = [a for a in adm.values() if args.all or a.decision != "eligible"]
+    if args.json:
+        print(json.dumps([a.to_dict() for a in rows], indent=2, default=str))
+        return 0
+    counts: dict[str, int] = {}
+    for a in adm.values():
+        key = a.decision or a.file_state
+        counts[key] = counts.get(key, 0) + 1
+    print(f"{len(adm)} episodes: " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
+    for a in rows:
+        manual = f"  (manual: {a.manual['decision']} by {a.manual['author']})" if a.manual else ""
+        print(f"  {a.episode_id[:8]} {a.file_state:<11} {str(a.decision):<9} {a.split:<10} "
+              f"{','.join(a.reasons)}{manual}")
+    return 0
+
+
+def cmd_decide(args: argparse.Namespace) -> int:
+    ds = _open(args.path)
+    if ds is None:
+        return 2
+    match = [e.episode_id for e in ds.episodes() if e.episode_id.startswith(args.episode)]
+    if len(match) != 1:
+        print(f"error: {len(match)} episodes match {args.episode!r}", file=sys.stderr)
+        return 2
+    ds.decide(match[0], args.decision, args.reason)
+    a = ds.admissions()[match[0]]
+    print(f"{match[0][:8]}: now {a.decision} ({','.join(a.reasons)})")
+    if a.manual and a.manual.get("ignored_because"):
+        print(f"  the decision cannot override: {', '.join(a.manual['ignored_because'])}")
+    return 0
+
+
+def cmd_publish(args: argparse.Namespace) -> int:
+    from robotdata_sdk.snapshots import PublishError, diff
+
+    ds = _open(args.path)
+    if ds is None:
+        return 2
+    before = ds.snapshot()
+    try:
+        res = ds.publish(reason=args.reason, schema_hash=args.schema)
+    except PublishError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    snap = res.snapshot
+    print(f"{res.message}: {snap.id}  " + ", ".join(f"{k} {v}"
+                                                   for k, v in snap.manifest["counts"].items()))
+    if res.created and before is not None:
+        d = diff(before, snap)
+        print(f"  vs {before.id}: +{len(d['added'])} / -{len(d['removed'])} episodes, "
+              f"steps {d['steps']['before']} -> {d['steps']['after']}")
+    for title, group in (("review", res.review), ("excluded", res.excluded),
+                         ("not ready", res.not_ready)):
+        if group:
+            reasons: dict[str, int] = {}
+            for rs in group.values():
+                for r in rs:
+                    reasons[r] = reasons.get(r, 0) + 1
+            print(f"  {title}: {len(group)} (" + ", ".join(f"{k} {v}" for k, v in
+                                                          sorted(reasons.items())) + ")")
+    return 0
+
+
+def cmd_snapshots(args: argparse.Namespace) -> int:
+    from robotdata_sdk.snapshots import history
+
+    ds = _open(args.path)
+    if ds is None:
+        return 2
+    cur = ds.snapshot()
+    for snap in ds.snapshots():
+        mark = "*" if cur and snap.id == cur.id else " "
+        counts = ", ".join(f"{k} {v}" for k, v in snap.manifest["counts"].items())
+        print(f"{mark} {snap.id}  {snap.manifest['created_at'][:19]}  {counts}  "
+              f"parent {snap.manifest['parent_id']}  {snap.manifest['reason']}")
+    if args.history:
+        for h in history(ds):
+            print(f"  {h['at_utc'][:19]} {h['event']:<9} {h['snapshot_id']} by {h['author']}")
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    ds = _open(args.path)
+    if ds is None:
+        return 2
+    print(json.dumps(ds.diff(args.a, args.b), indent=2))
+    return 0
+
+
+def cmd_revert(args: argparse.Namespace) -> int:
+    from robotdata_sdk.snapshots import SnapshotUnavailable
+
+    ds = _open(args.path)
+    if ds is None:
+        return 2
+    try:
+        snap = ds.revert(args.snapshot, args.reason)
+    except SnapshotUnavailable as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"latest is now {snap.id}")
     return 0
 
 
@@ -301,10 +413,47 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("archive")
     e.add_argument("out", help="new folder to create")
     e.add_argument("--episode", action="append", help="episode id (repeatable; default all)")
+    e.add_argument("--snapshot", help="export the train rows of a snapshot")
     e.add_argument("--fps", type=float, help="required for episodes not imported from LeRobot")
     e.add_argument("--robot-type")
     e.add_argument("--overwrite", action="store_true")
     e.set_defaults(func=cmd_export)
+
+    r = sub.add_parser("review", help="admission decisions and reasons")
+    r.add_argument("path")
+    r.add_argument("--all", action="store_true", help="also list eligible episodes")
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(func=cmd_review)
+
+    dc = sub.add_parser("decide", help="manual accept/reject of an episode")
+    dc.add_argument("path")
+    dc.add_argument("episode", help="episode id or unique prefix")
+    dc.add_argument("decision", choices=["accept", "reject"])
+    dc.add_argument("--reason", required=True)
+    dc.set_defaults(func=cmd_decide)
+
+    pb = sub.add_parser("publish", help="publish a snapshot of eligible episodes")
+    pb.add_argument("path")
+    pb.add_argument("--reason", default="manual publish")
+    pb.add_argument("--schema", help="schema hash to publish (to switch schemas explicitly)")
+    pb.set_defaults(func=cmd_publish)
+
+    sn = sub.add_parser("snapshots", help="list snapshots")
+    sn.add_argument("path")
+    sn.add_argument("--history", action="store_true")
+    sn.set_defaults(func=cmd_snapshots)
+
+    df = sub.add_parser("diff", help="compare two snapshots")
+    df.add_argument("path")
+    df.add_argument("a")
+    df.add_argument("b")
+    df.set_defaults(func=cmd_diff)
+
+    rv = sub.add_parser("revert", help="make an older snapshot latest again")
+    rv.add_argument("path")
+    rv.add_argument("snapshot")
+    rv.add_argument("--reason", required=True)
+    rv.set_defaults(func=cmd_revert)
 
     for name in ("watch", "sync"):
         t = sub.add_parser(name, help="not implemented yet")
