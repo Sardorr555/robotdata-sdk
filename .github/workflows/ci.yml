@@ -50,7 +50,7 @@ jobs:
           PY=clean/bin/python; [ -f "$PY" ] || PY=clean/Scripts/python.exe
           "$PY" -m pip install dist/*.whl
           "$PY" scripts/smoke.py ./smoke-runs
-          "$PY" -m robotdata_sdk.cli verify ./smoke-runs
+          "$PY" -m robotdata_sdk verify ./smoke-runs
 
   oldest-deps:
     runs-on: ubuntu-latest
