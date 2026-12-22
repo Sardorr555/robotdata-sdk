@@ -35,6 +35,7 @@ from robotdata_sdk._util import (
 )
 from robotdata_sdk._version import __version__
 from robotdata_sdk.quality import (
+    FACT_COLUMNS,
     Admission,
     Rule,
     evaluate,
@@ -148,30 +149,38 @@ def list_snapshots(ds: Dataset) -> list[Snapshot]:
 
 def _row_for(ds: Dataset, adm: Admission) -> dict[str, Any]:
     ep = ds.episode(adm.episode_id)
-    m = ep.manifest
-    table = ep.read(columns=["t_ns", "action_sent", "action_source", "intervention"])
+    return make_row(ep.meta, ep.manifest, ep.read(columns=FACT_COLUMNS), adm)
+
+
+def make_row(meta: dict[str, Any], m: dict[str, Any], table: Any, adm: Admission
+             ) -> dict[str, Any]:
+    """One snapshot row: the admitted range with its files, steps and target mask."""
     t = table["t_ns"].to_pylist()
     from_ns = adm.from_ns if adm.from_ns is not None else 0
     to_ns = adm.to_ns if adm.to_ns is not None else (t[-1] + 1 if t else 0)
     in_range = [i for i, x in enumerate(t) if from_ns <= x < to_ns]
-    mask = target_mask(table, ep.meta, adm.mask_kind)
+    mask = target_mask(table, meta, adm.mask_kind)
     sub = mask[in_range] if in_range else mask[:0]
     files = [{"path": p["path"], "sha256": p["sha256"], "bytes": p["bytes"]}
              for p in m["parts"]]
     files += [{"path": s["uri"], "sha256": s["sha256"], "bytes": s["bytes"]}
               for s in m.get("streams", [])]
     return {
-        "origin_id": ep.meta.get("origin_id") or ep.episode_id,
-        "episode_id": ep.episode_id,
-        "revision": ep.meta.get("revision") or "r0",
+        "origin_id": meta.get("origin_id") or adm.episode_id,
+        "episode_id": adm.episode_id,
+        "revision": meta.get("revision") or "r0",
         "from_ns": int(from_ns), "to_ns": int(to_ns),
         "split": adm.split,
-        "source": ds.layout.rel(ds.layout.episode_dir(ep.episode_id)),
+        "source": f"episodes/{adm.episode_id}",
         "files": sorted(files, key=lambda f: f["path"]),
         "steps": len(in_range),
         "mask": {"kind": adm.mask_kind, "targets": int(sub.sum()), "hash": mask_hash(sub)},
         "manual": bool(adm.manual and adm.decision == "eligible"),
     }
+
+
+def sort_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(rows, key=_sort_key)
 
 
 def _sort_key(r: dict[str, Any]) -> tuple:
@@ -216,6 +225,28 @@ def composition_hash(rows: list[dict[str, Any]], schema_hash: str, rule: Rule,
             "rule_hash": rule.hash, "transform_hash": transform_hash,
             "normalization_hash": normalization_hash, "sampling": SAMPLING}
     return sha256_bytes(canonical_json(body))
+
+
+def snapshot_id_for(comp: str) -> str:
+    return "snap-" + comp[:16]
+
+
+def snapshot_manifest(rows: list[dict[str, Any]], comp: str, schema_hash: str, rule: Rule, *,
+                      dataset_id: str, parent_id: str | None, author: str, reason: str,
+                      transform_hash: str = IDENTITY_TRANSFORM,
+                      normalization_hash: str | None = None) -> dict[str, Any]:
+    """Manifest v1 (spec §12). Shared by local publishing and the Team server."""
+    return {
+        "snapshot_version": SNAPSHOT_VERSION, "snapshot_id": snapshot_id_for(comp),
+        "dataset_id": dataset_id, "parent_id": parent_id, "schema_version": 1,
+        "created_at": utc_now_iso(), "author": author, "reason": reason,
+        "schema_hash": schema_hash, "rule_revision": rule.revision, "rule": rule.to_dict(),
+        "rule_hash": rule.hash, "transform_hash": transform_hash,
+        "normalization_hash": normalization_hash, "eval_snapshot_id": None,
+        "adapter_version": f"robotdata-sdk {__version__}", "sampling": SAMPLING,
+        "composition_hash": comp, "counts": dict(Counter(r["split"] for r in rows)),
+        "rows": rows,
+    }
 
 
 class _Lock:
@@ -273,7 +304,7 @@ def publish(ds: Dataset, *, reason: str = "auto", author: str | None = None,
                                                        "nothing to publish"))
             return res
         comp = composition_hash(rows, target, rule, transform_hash, normalization_hash)
-        snap_id = "snap-" + comp[:16]
+        snap_id = snapshot_id_for(comp)
         existing = sdir / f"{snap_id}.json"
         if existing.exists():
             snap = load(ds, snap_id)
@@ -284,28 +315,10 @@ def publish(ds: Dataset, *, reason: str = "auto", author: str | None = None,
             return res
         # pin splits of every origin group that enters a snapshot (spec §12 step 1)
         pin_splits(ds, {r["origin_id"]: r["split"] for r in rows})
-        manifest = {
-            "snapshot_version": SNAPSHOT_VERSION,
-            "snapshot_id": snap_id,
-            "dataset_id": ds.dataset_id,
-            "parent_id": parent.id if parent else None,
-            "schema_version": 1,
-            "created_at": utc_now_iso(),
-            "author": author or "auto",
-            "reason": reason,
-            "schema_hash": target,
-            "rule_revision": rule.revision,
-            "rule": rule.to_dict(),
-            "rule_hash": rule.hash,
-            "transform_hash": transform_hash,
-            "normalization_hash": normalization_hash,
-            "eval_snapshot_id": None,
-            "adapter_version": f"robotdata-sdk {__version__}",
-            "sampling": SAMPLING,
-            "composition_hash": comp,
-            "counts": dict(Counter(r["split"] for r in rows)),
-            "rows": rows,
-        }
+        manifest = snapshot_manifest(
+            rows, comp, target, rule, dataset_id=ds.dataset_id,
+            parent_id=parent.id if parent else None, author=author or "auto", reason=reason,
+            transform_hash=transform_hash, normalization_hash=normalization_hash)
         data = json.dumps(manifest, indent=1, sort_keys=True, ensure_ascii=False).encode()
         atomic_write_bytes(existing, data)
         atomic_write_bytes(existing.with_suffix(".sha256"), (sha256_bytes(data) + "\n").encode())

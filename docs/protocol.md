@@ -52,5 +52,8 @@ at least `Retry-After`).
    `MISSING_PARTS`, those parts are sent again.
 6. Local data is never deleted to make room for new data.
 
+7. `202` means the upload is complete. The server then checks the files (`validating`) and the
+   episode becomes `ready` or `quarantined`; the client does not need to wait for that.
+
 Not yet synced: external media streams referenced in place (imported videos); those episodes
 are skipped with `STREAMS_NOT_SYNCED`.

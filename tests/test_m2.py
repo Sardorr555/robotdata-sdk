@@ -487,3 +487,16 @@ def test_flags_in_a_demonstration_keep_all_targets(tmp_path):
     ep_id = record(tmp_path, mode="demonstration", steps=6, human=range(2, 4))[0]
     adm = Dataset.open(tmp_path).admissions()[ep_id]
     assert adm.decision == "eligible" and adm.mask_kind == "actions"
+
+
+def test_clock_running_backwards_is_excluded(tmp_path):
+    with Recorder.local(tmp_path, source="sim", schema=S) as rec:
+        ep = rec.start_episode("reach", mode="demonstration")
+        for t in (0, 100, 50, 200):
+            rec.try_log({"observation": np.zeros(3, np.float32),
+                         "action_sent": np.zeros(2, np.float32)}, t_ns=t)
+        rec.end_episode("success")
+    ds = Dataset.open(tmp_path)
+    ds.decide(ep, "accept", "looks fine")
+    adm = ds.admissions()[ep]
+    assert adm.decision == "excluded" and adm.reasons == ["BAD_CLOCK"]

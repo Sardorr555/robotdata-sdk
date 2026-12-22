@@ -4,7 +4,6 @@
   "6": "CI workflow",
   "9": "Recorder acceptance tests (C01, C02, C08)",
   "11": "Snapshot verification and diff",
-  "13": "HDF5 importer tests",
   "17": "Gymnasium wrapper tests",
   "24": "Adapters package",
   "26": "Project root",

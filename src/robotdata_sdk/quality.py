@@ -45,7 +45,7 @@ SPLIT_PRIORITY = {"test": 0, "validation": 1, "train": 2}  # a group with a test
 # Reasons a manual decision can never override.
 HARD_REASONS = frozenset({"REVOKED", "SCHEMA_MISMATCH", "SPLIT_CONFLICT", "HOLDOUT",
                           "SOURCE_INVALID", "SOURCE_NOT_ALLOWED", "POLICY_NOT_ALLOWED",
-                          "MISSING_ACTION"})
+                          "MISSING_ACTION", "BAD_CLOCK"})
 VIEW_BEFORE_NS = 2_000_000_000
 VIEW_AFTER_NS = 1_000_000_000
 
@@ -270,70 +270,111 @@ def evaluate(ds: Dataset, *, rule: Rule | None = None, schema_hash: str | None =
 
 def _evaluate_one(ds: Dataset, ep: Episode, rule: Rule, schema_hash: str | None,
                   revoked: set[str], groups: dict[str, str], verify_files: bool) -> Admission:
-    meta = ep.meta
-    origin = meta.get("origin_id") or ep.episode_id
-    group_split = groups.get(origin, meta.get("split", "train"))
+    origin = ep.meta.get("origin_id") or ep.episode_id
     file_state = ds.check_episode(ep.episode_id).status if verify_files else ep.status
-    adm = Admission(ep.episode_id, file_state, None, split=group_split)
-    if file_state != "ready":
+    facts = episode_facts(ep.read(columns=FACT_COLUMNS), ep.meta) if file_state == "ready" \
+        else None
+    return admit(ep.meta, facts, rule, episode_id=ep.episode_id, file_state=file_state,
+                 schema_hash=schema_hash, group_split=groups.get(origin),
+                 revoked=ep.episode_id in revoked, manual=last_decision(ds, ep.episode_id))
+
+
+FACT_COLUMNS = ["t_ns", "action_sent", "action_source", "intervention"]
+
+
+@dataclass(frozen=True)
+class EpisodeFacts:
+    """What admission needs to know about the recorded steps (computed once per episode)."""
+
+    rows: int
+    end_ns: int                 # exclusive end of the attempt
+    clock_ok: bool              # time never runs backwards
+    actions_ok: bool            # every step but the final observation has an action
+    corrections: bool           # an operator took over from the policy
+    intervals: tuple[dict[str, int], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.__dict__, "intervals": list(self.intervals)}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> EpisodeFacts:
+        return cls(**{**d, "intervals": tuple(d.get("intervals", ()))})
+
+
+def episode_facts(table: pa.Table, meta: dict[str, Any]) -> EpisodeFacts:
+    t = np.asarray(table["t_ns"].to_pylist(), dtype=np.int64)
+    actions = table["action_sent"].to_pylist()
+    actions_ok = bool(actions) and any(a is not None for a in actions) \
+        and all(a is not None for a in actions[:-1])
+    # A correction is an operator taking over from the policy; in a demonstration every
+    # action is already the human's, so the whole demonstration stays the target.
+    ivs = interventions(table, meta) if table.num_rows and \
+        meta.get("mode") in AUTONOMOUS_MODES else []
+    return EpisodeFacts(rows=table.num_rows, end_ns=int(t[-1]) + 1 if len(t) else 0,
+                        clock_ok=not bool(np.any(np.diff(t) < 0)), actions_ok=actions_ok,
+                        corrections=bool(ivs), intervals=tuple(i.to_dict() for i in ivs))
+
+
+def admit(meta: dict[str, Any], facts: EpisodeFacts | None, rule: Rule, *, episode_id: str,
+          file_state: str, schema_hash: str | None = None, group_split: str | None = None,
+          revoked: bool = False, manual: dict[str, Any] | None = None) -> Admission:
+    """The admission rule itself: a pure function shared by the local SDK and the server."""
+    declared = meta.get("split", "train")
+    split = group_split or declared
+    adm = Admission(episode_id, file_state, None, split=split)
+    if file_state != "ready" or facts is None:
         adm.reasons.append({"incomplete": "MISSING_PART", "recording": "NOT_CLOSED"}
                            .get(file_state, "HASH_MISMATCH"))
         return adm
 
     hard: list[str] = []
     soft: list[str] = []
-    if ep.episode_id in revoked:
+    mode = meta.get("mode")
+    if revoked:
         hard.append("REVOKED")
     imported = meta.get("admission") or {}
     if imported.get("status") == "excluded":
         hard.append(imported.get("reason", "SOURCE_INVALID"))
     if schema_hash is not None and meta.get("schema_hash") != schema_hash:
         hard.append("SCHEMA_MISMATCH")
-    if meta.get("split", "train") != group_split:
+    if declared != split:
         hard.append("SPLIT_CONFLICT")
-    if meta.get("mode") == "eval":
+    if mode == "eval":
         hard.append("HOLDOUT")
     if rule.allowed_sources is not None and meta.get("source_id") not in rule.allowed_sources:
         hard.append("SOURCE_NOT_ALLOWED")
-
-    table = ep.read(columns=["t_ns", "action_sent", "action_source", "intervention"])
-    actions = table["action_sent"].to_pylist()
-    if not actions or all(a is None for a in actions) or any(a is None for a in actions[:-1]):
+    if not facts.actions_ok:
         hard.append("MISSING_ACTION")
-    # A correction is an operator taking over from the policy; in a demonstration every
-    # action is already the human's, so the whole demonstration stays the target.
-    corrections = (meta.get("mode") in AUTONOMOUS_MODES and table.num_rows > 0
-                   and bool(intervention_rows(table, meta).any()))
-    if corrections:
+    if not facts.clock_ok:
+        hard.append("BAD_CLOCK")
+    if facts.corrections:
         adm.mask_kind = "human_corrections"
 
-    if meta.get("mode") in AUTONOMOUS_MODES:
+    outcome = meta.get("outcome") or "unknown"
+    failed = outcome in ("failure", "cancelled") and not rule.accept_failures
+    if mode in AUTONOMOUS_MODES:
         policy = meta.get("policy_id") or meta.get("policy_hash")
-        if meta.get("mode") == "train_rollout" and rule.allowed_policies is not None \
+        if mode == "train_rollout" and rule.allowed_policies is not None \
                 and policy not in rule.allowed_policies:
             hard.append("POLICY_NOT_ALLOWED")
-        outcome = meta.get("outcome", "unknown")
-        if corrections:
+        if facts.corrections:
             if rule.corrections != "accept":
                 soft.append("CORRECTION_REVIEW")
         elif outcome == "unknown":
             soft.append("OUTCOME_UNKNOWN")
-        elif outcome in ("failure", "cancelled") and not rule.accept_failures:
+        elif failed:
             soft.append("FAILED_ATTEMPT")
-    elif meta.get("outcome") in ("failure", "cancelled") and not rule.accept_failures:
+    elif failed:
         soft.append("FAILED_ATTEMPT")
-
     if meta.get("end_reason") == "segment":
         soft.append("TECHNICAL_SEGMENT")  # a 60 s cut says nothing about the task (spec §07)
 
-    manual = last_decision(ds, ep.episode_id)
     adm.reasons = hard + soft
     if hard:
         adm.decision = "excluded"
         if manual:
             adm.manual = {**manual, "ignored_because": hard}
-        return adm
-    if manual:
+    elif manual:
         adm.manual = manual
         if manual["decision"] == "reject":
             adm.decision = "excluded"
@@ -342,13 +383,10 @@ def _evaluate_one(ds: Dataset, ep: Episode, rule: Rule, schema_hash: str | None,
             adm.decision = "eligible"
             adm.reasons = ["MANUAL_ACCEPT"]
             adm.from_ns, adm.to_ns = manual.get("from_ns"), manual.get("to_ns")
-        return adm
-    if "FAILED_ATTEMPT" in soft:
+    elif "FAILED_ATTEMPT" in soft:
         adm.decision = "excluded"
-    elif soft:
-        adm.decision = "review"
     else:
-        adm.decision = "eligible"
+        adm.decision = "review" if soft else "eligible"
     return adm
 
 
