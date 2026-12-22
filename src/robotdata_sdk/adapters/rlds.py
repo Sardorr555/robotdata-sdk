@@ -27,6 +27,7 @@ from robotdata_sdk._util import new_id, sha256_file
 from robotdata_sdk.adapters.common import (
     ImportIssue,
     ImportReport,
+    adopt_schema,
     base_meta,
     coerce_or_issue,
     content_hash,
@@ -203,7 +204,8 @@ def import_rlds(src: str | Path, archive: str | Path, *, source_id: str | None =
                 field_map: dict[str, str] | None = None, fps: float | None = None,
                 tfds_split: str = "train", last_step_action: str = "drop",
                 mode: str = "demonstration", action_source: str = "unknown",
-                split: str = "train", dataset_id: str = "default") -> ImportReport:
+                split: str = "train", dataset_id: str = "default",
+                schema: SourceSchema | None = None) -> ImportReport:
     """Import an RLDS (TFDS) dataset. Re-running it is idempotent."""
     if last_step_action not in ("drop", "keep"):
         raise ValueError("last_step_action must be 'drop' or 'keep'")
@@ -219,12 +221,15 @@ def import_rlds(src: str | Path, archive: str | Path, *, source_id: str | None =
             raise SchemaError(f"{k} must stay mapped to itself (RLDS episode structure)")
     if "time" not in fmap.values() and fps is None:
         raise RLDSFormatError("RLDS steps have no timestamp: pass fps= (time is never guessed)")
-    schema = schema_from_map(source_id, {k: _spec(f) for k, f in sig.items()
+    found = schema_from_map(source_id, {k: _spec(f) for k, f in sig.items()
                                          if f["kind"] == "tensor"}, fmap)
+    given = schema if schema and schema.schema_hash != found.schema_hash else None
+    schema = adopt_schema(found, schema)
     save_schema(layout, source_id, schema)
     remember_field_map(layout, source_id, sig, fmap)
     rev = revision_hash(fmap, action_source=action_source, fps=fps,
-                        last_step_action=last_step_action)
+                        last_step_action=last_step_action,
+                        **({"schema": given.schema_hash} if given else {}))
     report = ImportReport(import_id=new_id(), source_id=source_id, source_path=str(source.root))
     journal = Journal(layout.journal)
     try:

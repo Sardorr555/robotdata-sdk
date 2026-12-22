@@ -343,6 +343,30 @@ def build(root: Path, server: str | None = None, dataset: str | None = None,
                  "--key-env", key_env, "--once"]
             return cli(*a, *(["--source", source] if source else []))
 
+        @tool(write, f"Import a dataset into {server}")
+        def upload_dataset(path: Annotated[str, Field(
+                description="dataset folder, archive or .zip")],
+                field_map: Annotated[str | None, Field(
+                    description="JSON file: feature -> target")] = None,
+                source: str | None = None, fps: float | None = None, task: str | None = None,
+                mode: Literal["demonstration", "teleop", "train_rollout", "sim",
+                              "eval"] = "demonstration",
+                action_source: Literal["human", "policy", "unknown"] = "unknown",
+                split: Literal["train", "validation", "test"] = "train",
+                only_look: Annotated[bool, Field(
+                    description="send and describe it, import nothing yet")] = False) -> str:
+            """Send an existing LeRobot, HDF5 or RLDS dataset, or an archive with imported
+            episodes, to the team's server. Needs a researcher key."""
+            with_key()
+            a = ["upload", str(inside(path)), "--server", server, "--dataset", dataset,
+                 "--key-env", key_env, "--mode", mode, "--action-source", action_source,
+                 "--split", split, "--json"]
+            for k, v in (("--map", field_map and str(inside(field_map))), ("--source", source),
+                         ("--fps", fps and str(fps)), ("--task", task)):
+                if v:
+                    a += [k, v]
+            return cli(*a, *(["--scan-only"] if only_look else []))
+
         @tool(write, f"Copy a version from {server}")
         def copy_from_server(into: Annotated[str, Field(description="folder for the copy")],
                              version_id: str | None = None) -> str:

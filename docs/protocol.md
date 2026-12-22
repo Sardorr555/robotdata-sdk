@@ -66,6 +66,7 @@ A **trainer key** reads published versions and writes to the runs it opened.
 | `GET /snapshots/{s}/manifest` | – | the manifest's exact bytes; `410 SNAPSHOT_UNAVAILABLE` after a revocation |
 | `GET /snapshots/{s}/episodes?cursor=` | – | `items: [{episode_id, meta, manifest, manifest_sha256}]`, `schemas: {"source/hash": schema}`, `next_cursor` |
 | `GET /episodes/{e}/streams/{s}/parts/{n}` | – | part bytes |
+| `GET /episodes/{e}/media/{sha256}` | – | a camera file of an imported episode, with Range |
 | `POST /datasets/{d}/runs` | name, mode, seed, snapshot_id, policy_id, code_ref, config | `201` with the run id |
 | `PUT /runs/{r}/epochs/{k}` | `{}`, `{"accept_snapshot_id"}` or `{"offline_snapshot_id"}` | the version fixed for the epoch and its status; repeating returns the same one |
 | `POST /runs/{r}/confirmations` | `items: [{kind: read or step, number, epoch, attempt, samples, status, metrics}]` | all or nothing; an item seen before is accepted if it is identical, else `409` |
@@ -76,5 +77,18 @@ A **trainer key** reads published versions and writes to the runs it opened.
 epoch boundary; it must be one the run had already used. Step and read numbers come from the run's
 journal, so delivering the journal again repeats the same calls.
 
-Not yet synced: external media streams referenced in place (imported videos); those episodes
-are skipped with `STREAMS_NOT_SYNCED`.
+## Importing an existing dataset
+
+`robotdata upload` (`robotdata_sdk.upload`) needs a researcher key or an owner's token:
+
+1. `POST /datasets/{d}/uploads` `{name}` gives the upload's id, or `{hub, revision}` lets the
+   server fetch a public Hugging Face dataset.
+2. `PUT /uploads/{u}/files/{path}?offset=N` appends a block and answers with the file's size;
+   `409 OFFSET_MISMATCH` says in `details.bytes` where to go on.
+3. `POST /uploads/{u}/scan` answers `202` with a job; `GET /jobs/{id}` until it is `done`: format,
+   signals with their proposed meaning, first steps, licence, `fits_dataset`.
+4. `POST /datasets/{d}/imports` `{upload_id, field_map, fps, task, mode, ...}` answers `202` with a
+   job whose result has `counts` and `issues`.
+
+`robotdata sync` sends only recordings of the SDK. Imported episodes go up with
+`robotdata upload <archive>`, together with the camera files the archive refers to.

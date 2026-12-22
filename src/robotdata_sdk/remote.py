@@ -64,6 +64,10 @@ class ServerError(RuntimeError):
         super().__init__(f"{self.code}: {body.get('message', '')}")
 
 
+MEDIA = re.compile(r"media/[0-9a-f]{64}(\.[A-Za-z0-9]{1,8})?")  # camera files, by content
+MEDIA_STREAM = "media"
+
+
 def _key(key: str | None) -> str:
     key = key or os.environ.get("ROBOTDATA_KEY")
     if not key:
@@ -194,10 +198,12 @@ class RemoteDataset(Dataset):
         atomic_write_bytes(dest, raw)
         atomic_write_bytes(dest.with_suffix(".sha256"), (want + "\n").encode())
 
-    def _metadata(self, sid: str, manifest: dict[str, Any]) -> dict[str, tuple[str, str, int]]:
+    def _metadata(self, sid: str, manifest: dict[str, Any]
+                  ) -> dict[str, tuple[str, str, int | str]]:
         """Write episode files and schemas; return {part path: (episode, stream, number)}."""
-        parts: dict[str, tuple[str, str, int]] = {}
+        parts: dict[str, tuple[str, str, int | str]] = {}
         seen: set[str] = set()
+        shared: dict[str, set[str]] = {}
         cursor: str | None = ""
         while cursor is not None:
             page = self._versions_call(
@@ -213,11 +219,13 @@ class RemoteDataset(Dataset):
                 if sha256_bytes(it["manifest"].encode()) != it["manifest_sha256"]:
                     raise RunError(f"manifest of episode {ep} was damaged on the way")
                 m = json.loads(it["manifest"])
-                if m.get("streams"):
-                    raise RunError(f"episode {ep} has video streams; this SDK version cannot "
-                                   "pull them yet")
                 for p in m["parts"]:
                     parts[p["path"]] = (ep, p["stream_id"], p["part_no"])
+                for st in m.get("streams", []):  # one file may serve many episodes
+                    if MEDIA.fullmatch(st["uri"]) is None or st["sha256"] not in st["uri"]:
+                        raise RunError(f"version {sid} lists an unexpected file {st['uri']!r}")
+                    parts[st["uri"]] = (ep, MEDIA_STREAM, st["sha256"])
+                    shared.setdefault(ep, set()).add(st["uri"])
                 self._save_schema(source, SourceSchema.from_dict(
                     page["schemas"][f"{source}/{meta['schema_hash']}"]))
                 atomic_write_bytes(self.layout.manifest_file(ep), it["manifest"].encode())
@@ -228,6 +236,8 @@ class RemoteDataset(Dataset):
             cursor = page["next_cursor"]
         for r in manifest["rows"]:
             for f in r["files"]:
+                if f["path"] in shared.get(r["episode_id"], ()):
+                    continue
                 ep, stream, n = parts.get(f["path"], (None, "", 0))
                 if r["episode_id"] not in seen or ep != r["episode_id"] or \
                         not NAME.fullmatch(stream) or \
@@ -247,7 +257,7 @@ class RemoteDataset(Dataset):
         p = self.root / f["path"]
         return p.exists() and p.stat().st_size == f["bytes"] and sha256_file(p) == f["sha256"]
 
-    def _download(self, todo: dict[str, tuple[dict[str, Any], tuple[str, str, int]]],
+    def _download(self, todo: dict[str, tuple[dict[str, Any], tuple[str, str, int | str]]],
                   progress: Callable[[int, int], None] | None, workers: int) -> None:
         if not todo:
             return
@@ -268,8 +278,10 @@ class RemoteDataset(Dataset):
                 pool.shutdown(wait=True, cancel_futures=True)
                 raise
 
-    def _one(self, f: dict[str, Any], where: tuple[str, str, int]) -> None:
+    def _one(self, f: dict[str, Any], where: tuple[str, str, int | str]) -> None:
         ep, stream, n = where
+        url = f"/episodes/{ep}/media/{n}" if stream == MEDIA_STREAM else \
+            f"/episodes/{ep}/streams/{stream}/parts/{n}"
         dest = self.root / f["path"]
         dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -279,8 +291,7 @@ class RemoteDataset(Dataset):
                 h = hashlib.sha256()
                 with open(tmp, "wb") as out:
                     status, err = self.http.fetch(
-                        f"/episodes/{ep}/streams/{stream}/parts/{n}",
-                        sink=lambda block: (out.write(block), h.update(block)))
+                        url, sink=lambda block: (out.write(block), h.update(block)))
                     if status == 410:
                         raise SnapshotUnavailable(
                             f"episode {ep} was revoked during the download",
@@ -332,6 +343,12 @@ class RemoteDataset(Dataset):
                 d = self.layout.episode_dir(ep)
                 freed += sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
                 shutil.rmtree(d)
+        used = {st["uri"] for ep in keep if self.layout.manifest_file(ep).exists()
+                for st in read_json(self.layout.manifest_file(ep)).get("streams", [])}
+        for p in (self.root / "media").glob("*"):
+            if f"media/{p.name}" not in used:
+                freed += p.stat().st_size
+                p.unlink()
         return freed
 
     # -- things that belong to the server -----------------------------------------

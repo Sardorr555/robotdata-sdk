@@ -46,6 +46,7 @@ from robotdata_sdk._version import __version__
 from robotdata_sdk.adapters.common import (
     ImportIssue,
     ImportReport,
+    adopt_schema,
     base_meta,
     coerce_or_issue,
     content_hash,
@@ -266,7 +267,8 @@ def _table_arrays(rows: pa.Table, columns: list[str]) -> dict[str, np.ndarray]:
 def import_lerobot(src: str | Path, archive: str | Path, *, source_id: str | None = None,
                    field_map: dict[str, str] | None = None, mode: str = "demonstration",
                    action_source: str = "unknown", split: str = "train",
-                   dataset_id: str = "default") -> ImportReport:
+                   dataset_id: str = "default",
+                   schema: SourceSchema | None = None) -> ImportReport:
     """Import a LeRobot v3 folder into a local archive. Re-running it is idempotent."""
     source = LeRobotSource(src)
     layout = Layout(archive)
@@ -275,10 +277,13 @@ def import_lerobot(src: str | Path, archive: str | Path, *, source_id: str | Non
     signature = {k: f for k, f in source.features.items() if k not in DEFAULT_FEATURES}
     fmap = resolve_field_map(layout, source_id, signature,
                              default_field_map(source.features), field_map)
-    schema = schema_from_lerobot(source_id, source.features, fmap)
+    found = schema_from_lerobot(source_id, source.features, fmap)
+    given = schema if schema and schema.schema_hash != found.schema_hash else None
+    schema = adopt_schema(found, schema)
     save_schema(layout, source_id, schema)
     remember_field_map(layout, source_id, signature, fmap)
-    rev = revision_hash(fmap, action_source=action_source)
+    rev = revision_hash(fmap, action_source=action_source,
+                        **({"schema": given.schema_hash} if given else {}))
 
     report = ImportReport(import_id=new_id(), source_id=source_id, source_path=str(source.root))
     journal = Journal(layout.journal)

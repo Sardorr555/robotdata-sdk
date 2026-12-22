@@ -205,6 +205,15 @@ class Dataset:
         return None
 
     # -- verification ------------------------------------------------------
+    def _media_hash(self, path: Path) -> str:
+        """Many episodes share one video file: read it once while it does not change."""
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+        cache = self.__dict__.setdefault("_media_hashes", {})
+        if key not in cache:
+            cache[key] = sha256_file(path)
+        return cache[key]
+
     def check_episode(self, episode_id: str) -> EpisodeCheck:
         meta = read_json(self.layout.episode_file(episode_id))
         manifest, err = read_manifest(self.layout, episode_id)
@@ -247,7 +256,7 @@ class Dataset:
             if not src.exists():
                 chk.issues.append(Issue("MISSING_PART", f"{st['kind']} {st['stream_id']} is "
                                         "missing", str(src)))
-            elif src.stat().st_size != st["bytes"] or sha256_file(src) != st["sha256"]:
+            elif src.stat().st_size != st["bytes"] or self._media_hash(src) != st["sha256"]:
                 chk.issues.append(Issue("HASH_MISMATCH", f"{st['kind']} {st['stream_id']} "
                                         "changed since import", str(src)))
         if not chk.issues and covered + chk.dropped != chk.seq_count:

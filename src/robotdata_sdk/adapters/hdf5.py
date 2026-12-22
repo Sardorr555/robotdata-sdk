@@ -27,6 +27,7 @@ from robotdata_sdk._util import new_id, sha256_file
 from robotdata_sdk.adapters.common import (
     ImportIssue,
     ImportReport,
+    adopt_schema,
     base_meta,
     check_time,
     coerce_or_issue,
@@ -128,16 +129,18 @@ def _spec(f: dict[str, Any]) -> FieldSpec:
     return FieldSpec(dtype=f["dtype"], shape=tuple(f["shape"]))
 
 
-def describe_hdf5(src: str | Path) -> dict[str, Any]:
+def describe_hdf5(src: str | Path, preview_steps: int = 5) -> dict[str, Any]:
     files = episode_files(src)
     with h5py.File(files[0], "r") as h:
         ds = _walk(h)
         sig = signature(ds)
         lengths = {p: d.shape[0] if d.shape else None for p, d in ds.items()}
         attrs = {k: _plain(v) for k, v in h.attrs.items()}
+        first = {p: _plain(d[:preview_steps]) for p, d in ds.items()
+                 if d.shape and d.ndim <= 2 and d.dtype.kind in "biuf"}
     fmap = default_field_map(sig)
     return {"format": "hdf5", "root": str(Path(src).resolve()), "files": len(files),
-            "first_file": files[0].name, "attrs": attrs,
+            "first_file": files[0].name, "attrs": attrs, "preview": first,
             "datasets": {p: {**sig[p], "length": lengths[p], "maps_to": fmap[p]} for p in sig}}
 
 
@@ -155,7 +158,8 @@ def import_hdf5(src: str | Path, archive: str | Path, *, source_id: str | None =
                 field_map: dict[str, str] | None = None, fps: float | None = None,
                 task: str | None = None, mode: str = "demonstration",
                 action_source: str = "unknown", split: str = "train",
-                dataset_id: str = "default") -> ImportReport:
+                dataset_id: str = "default",
+                schema: SourceSchema | None = None) -> ImportReport:
     """Import HDF5 episode files. Re-running it is idempotent."""
     src = Path(src).resolve()
     files = episode_files(src)
@@ -171,10 +175,13 @@ def import_hdf5(src: str | Path, archive: str | Path, *, source_id: str | None =
     fmap = resolve_field_map(layout, source_id, sig, default_field_map(sig), field_map)
     if "time" not in fmap.values() and fps is None:
         raise HDF5FormatError("no /timestamps in the files: pass fps= (time is never guessed)")
-    schema = schema_from_map(source_id, {p: _spec(f) for p, f in sig.items()}, fmap)
+    found = schema_from_map(source_id, {p: _spec(f) for p, f in sig.items()}, fmap)
+    given = schema if schema and schema.schema_hash != found.schema_hash else None
+    schema = adopt_schema(found, schema)
     save_schema(layout, source_id, schema)
     remember_field_map(layout, source_id, sig, fmap)
-    rev = revision_hash(fmap, action_source=action_source, fps=fps)
+    rev = revision_hash(fmap, action_source=action_source, fps=fps,
+                        **({"schema": given.schema_hash} if given else {}))
     report = ImportReport(import_id=new_id(), source_id=source_id, source_path=str(root))
     journal = Journal(layout.journal)
     try:

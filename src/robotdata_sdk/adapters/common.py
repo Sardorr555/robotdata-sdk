@@ -154,6 +154,26 @@ def schema_from_map(name: str, specs: dict[str, FieldSpec], fmap: dict[str, str]
     return SourceSchema(name=name, observation=obs, action=action)
 
 
+def adopt_schema(found: SourceSchema, want: SourceSchema | None) -> SourceSchema:
+    """Take the dataset's own schema (its units, names and numeric types) when the imported
+    signals fit it, so that both train together. Raises SchemaError with every difference."""
+    if want is None:
+        return found
+    a, b = ({**{f"observation.{k}": v for k, v in s.observation.items()}, "action": s.action}
+            for s in (found, want))
+    problems = [f"{k} is missing" for k in b if k not in a]
+    problems += [f"{k} is not in the dataset" for k in a if k not in b]
+    for k in a.keys() & b.keys():
+        if a[k].shape != b[k].shape:
+            problems.append(f"{k} has shape {list(a[k].shape)}, the dataset has "
+                            f"{list(b[k].shape)}")
+        elif np.dtype(a[k].dtype).kind != np.dtype(b[k].dtype).kind:
+            problems.append(f"{k} is {a[k].dtype}, the dataset has {b[k].dtype}")
+    if problems:
+        raise SchemaError("the signals do not fit the dataset: " + "; ".join(sorted(problems)))
+    return want
+
+
 def revision_hash(fmap: dict[str, str], **meaning: Any) -> str:
     """What the values mean is part of the revision: same map + same meaning -> same record."""
     return sha256_bytes(canonical_json({"field_map": fmap, **meaning}))

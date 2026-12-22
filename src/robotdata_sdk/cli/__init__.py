@@ -456,6 +456,48 @@ def cmd_pull(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_upload(args: argparse.Namespace) -> int:
+    """Import a dataset folder or an archive into a Team server's dataset."""
+    from robotdata_sdk.sync import Transient
+    from robotdata_sdk.upload import ServerRefused, Uploader
+
+    key = _server_key(args)
+    if not key:
+        return _no_key(args)
+
+    def show(what: str, done: int, total: int) -> None:
+        if not args.json:
+            print(f"\r{what}: {done / 1e6:.1f} of {total / 1e6:.1f} MB", flush=True,
+                  end="\n" if done == total else "")
+
+    options = {"field_map": _load_map(args.map), "fps": args.fps, "task": args.task,
+               "mode": args.mode, "action_source": args.action_source, "split": args.split,
+               "source": args.source}
+    try:
+        up = Uploader(args.server, key, args.dataset, allow_insecure=args.insecure)
+        upload = up.send(args.path, resume=args.resume, progress=show)
+        found = up.scan(upload)
+        if args.scan_only:
+            print(json.dumps(found, indent=2, ensure_ascii=False))
+            print(f"not imported; go on with: --resume {upload}", file=sys.stderr)
+            return 0
+        res = up.start(upload, {k: v for k, v in options.items() if v is not None})
+    except (ValueError, FileNotFoundError, ServerRefused, Transient, TimeoutError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        c = res["counts"]
+        print(", ".join(f"{k} {v}" for k, v in c.items()))
+        for i in res["issues"]:
+            print(f"  {i.get('path') or ''} episode {i.get('episode_index', '')}: "
+                  f"{i['code']}: {i['message']}")
+            if i.get("fix"):
+                print(f"    fix: {i['fix']}")
+    return 1 if any(res["counts"].get(k) for k in ("incomplete", "rejected")) else 0
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     """Send training reports that could not be delivered while the run was going on."""
     from robotdata_sdk.remote import RemoteDataset
@@ -606,12 +648,28 @@ def build_parser() -> argparse.ArgumentParser:
                     help="then delete episodes no readable version in the folder needs")
     pu.set_defaults(func=cmd_pull)
 
+    ul = sub.add_parser("upload", help="import a dataset or an archive into a Team server")
+    ul.add_argument("path", help="LeRobot, HDF5 or RLDS folder, a robotdata archive, or a .zip")
+    ul.add_argument("--server", required=True, help="https://team.example.com")
+    ul.add_argument("--dataset", required=True, help="server dataset id")
+    ul.add_argument("--source", help="source name on the server (default: from the folder)")
+    ul.add_argument("--map", help="JSON file: feature -> target")
+    ul.add_argument("--fps", type=float, help="recording rate, if the files hold no time")
+    ul.add_argument("--task")
+    ul.add_argument("--mode", choices=["demonstration", "teleop", "train_rollout", "sim", "eval"])
+    ul.add_argument("--action-source", choices=["human", "policy", "unknown"])
+    ul.add_argument("--split", choices=["train", "validation", "test"])
+    ul.add_argument("--scan-only", action="store_true", help="send and describe, do not import")
+    ul.add_argument("--resume", metavar="UPLOAD", help="go on with an interrupted upload")
+    ul.add_argument("--json", action="store_true")
+    ul.set_defaults(func=cmd_upload)
+
     rp = sub.add_parser("report", help="send training reports left over from an outage")
     rp.add_argument("path", help="the cache folder")
     rp.add_argument("run", nargs="?", help="only this run")
     rp.add_argument("--timeout", type=float, default=600)
     rp.set_defaults(func=cmd_report)
-    for x in (pu, rp):
+    for x in (pu, ul, rp):
         x.add_argument("--key-env", default="ROBOTDATA_KEY",
                        help="environment variable holding the key (default ROBOTDATA_KEY)")
         x.add_argument("--key-file", help="file holding the key")

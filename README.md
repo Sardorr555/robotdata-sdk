@@ -155,6 +155,19 @@ weights and takes the steps made after them out of the history. A complete scrip
 `run.report(ids, {"optimizer_step": False})`, a cancelled step as `{"skipped": True}`.
 `ds.training_run(..., resume=True)` (or `"auto"` on a server dataset) continues an interrupted epoch on the same snapshot and order.
 
+### Bring an existing dataset to a Team server
+
+```bash
+export ROBOTDATA_KEY=...        # a researcher key
+robotdata upload ./my_dataset --server https://team.example.com --dataset <id> --scan-only
+robotdata upload ./my_dataset --server https://team.example.com --dataset <id> \
+    --map map.json --fps 30 --task "open the box"
+```
+
+It takes a LeRobot v3, HDF5 or RLDS folder, a `.zip`, or a robotdata archive (camera files are
+sent along). An interrupted upload goes on with `--resume <upload>`; importing twice makes no
+duplicates.
+
 ### Let an AI work with it
 
 `robotdata mcp ./recordings` is an MCP server for the archives in one folder: an AI program looks
