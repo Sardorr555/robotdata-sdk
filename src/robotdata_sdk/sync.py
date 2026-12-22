@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import random
+import shutil
 import sqlite3
 import threading
 import time
@@ -308,8 +309,23 @@ class SyncClient:
         oldest = q("SELECT MIN(created_at) FROM parts p WHERE NOT EXISTS (SELECT 1 FROM "
                    "sync_parts s WHERE s.episode_id=p.episode_id AND s.stream_id=p.stream_id "
                    "AND s.part_no=p.part_no)").fetchone()[0]
-        return {"synced": synced, "pending_parts": pending, "conflicts": conflicts,
-                "oldest_pending": oldest, "sdk_version": __version__}
+        out = {"synced": synced, "pending_parts": pending, "conflicts": conflicts,
+               "oldest_pending": oldest, "sdk_version": __version__,
+               "disk_free_bytes": shutil.disk_usage(self.layout.root).free,
+               "dropped": q("SELECT COALESCE(SUM(n), 0) FROM (SELECT MAX(seq_to) - MIN(seq_from) "
+                            "+ 1 - SUM(rows) AS n FROM parts WHERE stream_id='steps' "
+                            "GROUP BY episode_id)").fetchone()[0]}
+        last = q("SELECT episode_id, rows, t_from_ns, t_to_ns FROM parts WHERE stream_id='steps' "
+                 "ORDER BY created_at DESC, part_no DESC LIMIT 1").fetchone()
+        if last:
+            ep, rows, t0, t1 = last
+            if rows > 1 and t1 > t0:
+                out["rate_hz"] = round((rows - 1) * 1e9 / (t1 - t0), 2)
+            try:
+                out["policy_id"] = read_json(self.layout.episode_file(ep)).get("policy_id")
+            except (OSError, ValueError):
+                pass  # the status must never stop the upload
+        return out
 
     def heartbeat(self) -> None:
         if self._source_server_id is None:

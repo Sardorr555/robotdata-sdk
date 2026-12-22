@@ -210,3 +210,19 @@ def test_cli_once(tmp_path, server, monkeypatch, capsys):
     record(tmp_path / "b", n=1)
     assert main(["sync", str(tmp_path / "b"), "--server", server.url, "--dataset", "ds-1",
                  "--once"]) == 2
+
+
+def test_status_reports_rate_model_losses_and_disk(tmp_path, server):
+    from robotdata_sdk import SourceSchema
+    with Recorder.local(tmp_path, source="arm", schema=SourceSchema.from_dict(ARM_SCHEMA)) as rec:
+        rec.start_episode("pick", mode="train_rollout", policy_id="pick@7")
+        limit = rec.max_queue
+        for i in range(40):
+            rec.max_queue = 0 if 10 <= i < 13 else limit
+            q = np.zeros(6, np.float32)
+            rec.try_log({"observation": {"state": q, "gripper": np.float32(0)},
+                         "action_sent": q}, t_ns=i * 20_000_000)
+        rec.end_episode("success")
+    st = client(tmp_path, server).status()
+    assert (st["rate_hz"], st["dropped"], st["policy_id"]) == (46.15, 3, "pick@7")
+    assert st["disk_free_bytes"] > 0
