@@ -261,7 +261,9 @@ class Recorder:
         now = time.monotonic()
         if now - self._level_at >= 0.25:
             du = shutil.disk_usage(self.layout.root)
-            level = (du.total - du.free) / du.total if du.total else 0.0
+            # like df: space reserved by the system or held back by a volume limit is neither
+            # used nor free, and must not stop a recording while free space remains
+            level = du.used / (du.used + du.free) if du.used + du.free else 1.0
             if self.quota_bytes:
                 level = max(level, self._used_bytes / self.quota_bytes)
             self._level, self._level_at = level, now

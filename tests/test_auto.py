@@ -100,7 +100,25 @@ def test_segments_share_session_and_stay_in_review(tmp_path):
     assert adm[ids[0]].decision == "review" and adm[ids[0]].reasons == ["TECHNICAL_SEGMENT"]
 
 
-def test_quota_warns_stops_records_loss_and_resumes(tmp_path):
+def fake_disk(monkeypatch, total, used, free):
+    from collections import namedtuple
+
+    import robotdata_sdk.recorder as r
+    usage = namedtuple("usage", "total used free")(total, used, free)
+    monkeypatch.setattr(r.shutil, "disk_usage", lambda _: usage)
+
+
+def test_reserved_space_is_not_counted_as_used(tmp_path, monkeypatch):
+    fake_disk(monkeypatch, total=1000, used=90, free=10)  # 900 reserved: really 90 % full
+    with Recorder.local(tmp_path / "a", source="arm", schema=JOINT) as rec:
+        assert rec._storage_level() == pytest.approx(0.9)
+    fake_disk(monkeypatch, total=1000, used=20, free=30)  # 5 % of the volume is free, 60 % of ours
+    with Recorder.local(tmp_path / "b", source="arm", schema=JOINT) as rec:
+        assert rec._storage_level() == pytest.approx(0.4)
+
+
+def test_quota_warns_stops_records_loss_and_resumes(tmp_path, monkeypatch):
+    fake_disk(monkeypatch, total=1000, used=100, free=900)  # not this machine's disk
     rec = Recorder.local(tmp_path, source="arm", schema=JOINT, quota_bytes=10**9)
     rec.start_episode("wipe", mode="demonstration")
     steps = stream([(3, 0.5)])
