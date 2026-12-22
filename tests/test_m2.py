@@ -239,6 +239,18 @@ def test_changed_source_blocks_old_snapshot(tmp_path):
         ds.revert(snap.id, "try")
 
 
+def test_unreadable_file_is_excluded_not_fatal(tmp_path):
+    """One file that cannot be opened at all must not stop the publication of the others."""
+    record(tmp_path, n=2)
+    bad = record(tmp_path, n=1, start=50)[0]
+    part = tmp_path / Dataset.open(tmp_path).episode(bad).manifest["parts"][0]["path"]
+    part.write_bytes(b"\0" * part.stat().st_size)
+    ds = Dataset.open(tmp_path)
+    res = ds.publish()
+    assert res.not_ready[bad] == ["HASH_MISMATCH"]
+    assert len(ds.snapshot().rows_for("train")) == 2
+
+
 def test_c07_exclusions_keep_working_version(tmp_path):
     test_ep = record(tmp_path, n=1, split="test", start=50)[0]
     record(tmp_path, n=4)

@@ -210,10 +210,9 @@ def build_rows(ds: Dataset, rule: Rule, schema_hash: str | None = None
     """Evaluate every attempt for one schema and return snapshot rows for the eligible ones."""
     first = evaluate(ds, rule=rule, schema_hash=None)
     target = _choose_schema(ds, first, schema_hash)
-    admissions = evaluate(ds, rule=rule, schema_hash=target, verify_files=False)
-    for ep_id in list(admissions):  # file state from the verified first pass
-        if first[ep_id].file_state != "ready":
-            admissions[ep_id] = first[ep_id]
+    # an episode finished after the first pass has no state yet and is checked here
+    admissions = evaluate(ds, rule=rule, schema_hash=target,
+                          file_states={k: a.file_state for k, a in first.items()})
     rows = [_row_for(ds, a) for a in admissions.values() if a.decision == "eligible"]
     rows = [r for r in rows if r["steps"] > 0]
     return sorted(rows, key=_sort_key), admissions, target

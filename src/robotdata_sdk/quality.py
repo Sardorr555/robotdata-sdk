@@ -255,23 +255,28 @@ def group_splits(episodes: list[Episode], pinned: dict[str, str]) -> dict[str, s
 
 
 def evaluate(ds: Dataset, *, rule: Rule | None = None, schema_hash: str | None = None,
-             verify_files: bool = True) -> dict[str, Admission]:
-    """Admission of every episode in the archive under ``rule`` for one target schema."""
+             verify_files: bool = True, file_states: dict[str, str] | None = None
+             ) -> dict[str, Admission]:
+    """Admission of every episode in the archive under ``rule`` for one target schema.
+
+    ``file_states`` carries the result of an earlier check, so files are not hashed again and a
+    file already known to be damaged is never opened."""
     rule = rule or ds.rule
     episodes = ds.episodes()
     revoked = revoked_ids(ds)
     groups = group_splits(episodes, pinned_splits(ds))
     out: dict[str, Admission] = {}
     for ep in episodes:
-        out[ep.episode_id] = _evaluate_one(ds, ep, rule, schema_hash, revoked, groups,
-                                           verify_files)
+        state = (file_states or {}).get(ep.episode_id)
+        if state is None:
+            state = ds.check_episode(ep.episode_id).status if verify_files else ep.status
+        out[ep.episode_id] = _evaluate_one(ds, ep, rule, schema_hash, revoked, groups, state)
     return out
 
 
 def _evaluate_one(ds: Dataset, ep: Episode, rule: Rule, schema_hash: str | None,
-                  revoked: set[str], groups: dict[str, str], verify_files: bool) -> Admission:
+                  revoked: set[str], groups: dict[str, str], file_state: str) -> Admission:
     origin = ep.meta.get("origin_id") or ep.episode_id
-    file_state = ds.check_episode(ep.episode_id).status if verify_files else ep.status
     facts = episode_facts(ep.read(columns=FACT_COLUMNS), ep.meta) if file_state == "ready" \
         else None
     return admit(ep.meta, facts, rule, episode_id=ep.episode_id, file_state=file_state,
