@@ -29,7 +29,7 @@ dependencies = [
 
 [project.optional-dependencies]
 video = ["av"]
-mcp = ["mcp>=2.4,<3"]
+mcp = ["mcp>=2.4,<3; python_version >= '3.11'"]
 gym = ["gymnasium"]
 torch = ["torch"]
 hdf5 = ["h5py"]
@@ -37,7 +37,8 @@ rlds = ["tensorflow-datasets>=4.9", "tensorflow>=2.15"]
 lerobot = ["lerobot==0.7.1"]
 # Spec §04: rerun-sdk >=0.38.1,<0.46.0; never imported by the core at startup.
 viz = ["rerun-sdk>=0.38.1,<0.46.0"]
-dev = ["pytest", "ruff", "gymnasium", "h5py", "mcp>=2.4,<3"]
+dev = ["pytest", "ruff", "gymnasium", "h5py",
+       "mcp>=2.4,<3; python_version >= '3.11'"]
 
 [project.urls]
 Repository = "https://github.com/Sardorr555/robotdata-sdk"

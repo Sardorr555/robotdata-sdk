@@ -45,7 +45,8 @@ def build(root: Path, server: str | None = None, dataset: str | None = None,
         from mcp.server.mcpserver.exceptions import ToolError
         from mcp.types import ToolAnnotations
     except ImportError as e:
-        raise ImportError("this needs: pip install 'robotdata-sdk[mcp]'") from e
+        raise ImportError("robotdata mcp needs Python 3.11 or newer and "
+                          "pip install 'robotdata-sdk[mcp]'") from e
 
     root = root.resolve()
     app = MCPServer("robotdata-local", title="robotdata on this computer", version=__version__,

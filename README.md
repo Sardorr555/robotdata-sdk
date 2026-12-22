@@ -159,7 +159,8 @@ weights and takes the steps made after them out of the history. A complete scrip
 
 `robotdata mcp ./recordings` is an MCP server for the archives in one folder: an AI program looks
 at recordings, decides on them, publishes versions, imports and exports datasets. It cannot leave
-that folder. Install `robotdata-sdk[mcp]`, then for example
+that folder. Install `robotdata-sdk[mcp]` (Python 3.11 or
+newer), then for example
 
 ```bash
 claude mcp add robotdata -- robotdata mcp /path/to/recordings
