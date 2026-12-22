@@ -27,3 +27,6 @@ graphify-out/.graphify_build.json
 graphify-out/.graphify_partition_cache.json
 graphify-out/.graphify_analysis.json
 graphify-out/20*/
+demo-runs/
+smoke-runs/
+dist/

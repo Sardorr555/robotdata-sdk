@@ -2,16 +2,21 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]
   pull_request:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python: ["3.10", "3.11", "3.12"]
+        include:
+          - {os: windows-latest, python: "3.10"}
+          - {os: windows-latest, python: "3.12"}
+          - {os: macos-latest, python: "3.12"}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,7 +25,32 @@ jobs:
       - run: pip install -e ".[gym,dev]"
       - run: ruff check src tests
       - run: pytest -q
-      - run: python examples/record_gym.py /tmp/runs && robotdata verify /tmp/runs
+      - run: python examples/record_gym.py ./demo-runs
+      - run: robotdata verify ./demo-runs
+
+  package:
+    # What a user gets from pip: the built files alone, in an empty environment.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - run: python -m venv clean
+      - name: Install the wheel, record and train
+        shell: bash
+        run: |
+          PY=clean/bin/python; [ -f "$PY" ] || PY=clean/Scripts/python.exe
+          "$PY" -m pip install dist/*.whl
+          "$PY" scripts/smoke.py ./smoke-runs
+          "$PY" -m robotdata_sdk.cli verify ./smoke-runs
 
   oldest-deps:
     runs-on: ubuntu-latest

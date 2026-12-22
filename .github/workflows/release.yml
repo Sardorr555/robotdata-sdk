@@ -1,0 +1,32 @@
+name: release
+
+# Publishing a GitHub release puts that version on PyPI. No token is stored: PyPI trusts this
+# workflow (pypi.org -> Publishing -> add a pending publisher: project robotdata-sdk, owner
+# Sardorr555, repository robotdata-sdk, workflow release.yml, environment pypi).
+on:
+  release:
+    types: [published]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build twine && python -m build && twine check --strict dist/*
+      - name: The tag must be the version in the code
+        run: test "v$(python -c "exec(open('src/robotdata_sdk/_version.py').read()); print(__version__)")" = "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with: {name: dist, path: dist}
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist}
+      - uses: pypa/gh-action-pypi-publish@release/v1

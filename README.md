@@ -4,8 +4,18 @@ Open-source Python SDK for robot learning data (Community edition).
 
 Connect a robot application or a Gymnasium environment once. The SDK then records every attempt automatically, validates finished episodes and keeps a versioned local dataset that a PyTorch training loop can follow. It works fully offline, with no account.
 
-> Status: stage 1, early development. Local recording, the Gymnasium wrapper and archive
-> verification work. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: alpha. Everything below works and is tested on Linux, Windows and macOS (Python 3.10 to
+> 3.12); the file format is version 1. See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Install
+
+```bash
+pip install "robotdata-sdk @ git+https://github.com/Sardorr555/robotdata-sdk"
+robotdata doctor
+```
+
+Only numpy and pyarrow come with it. Add what you need: `robotdata-sdk[torch]`, `[gym]`, `[hdf5]`,
+`[rlds]`, `[lerobot]`.
 
 ## Quick start
 
