@@ -24,6 +24,7 @@ Status of the open SDK against the stage-1 spec. Paid platform work lives in `ro
 | 15 | Local Rerun viewer | §04 | M2 |
 | 16 | Sync client to the Team API (`robotdata sync`), protocol in `docs/protocol.md` | §09, §16 | done |
 | 17 | Training on Team versions: pull into a cache, runs and steps reported from the journal, outages, revocation (`robotdata pull`, `robotdata report`) | §12, §14, §16 | done |
+| 18 | MCP server for local archives (`robotdata mcp`), so an AI can review, publish, import and export | – | done |
 
 ## Acceptance tests covered so far
 

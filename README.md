@@ -155,6 +155,21 @@ weights and takes the steps made after them out of the history. A complete scrip
 `run.report(ids, {"optimizer_step": False})`, a cancelled step as `{"skipped": True}`.
 `ds.training_run(..., resume=True)` (or `"auto"` on a server dataset) continues an interrupted epoch on the same snapshot and order.
 
+### Let an AI work with it
+
+`robotdata mcp ./recordings` is an MCP server for the archives in one folder: an AI program looks
+at recordings, decides on them, publishes versions, imports and exports datasets. It cannot leave
+that folder. Install `robotdata-sdk[mcp]`, then for example
+
+```bash
+claude mcp add robotdata -- robotdata mcp /path/to/recordings
+```
+
+or, in programs with a JSON file, `{"mcpServers": {"robotdata": {"command": "robotdata", "args":
+["mcp", "/path/to/recordings"]}}}`. Add `--server https://... --dataset ...` and the
+`ROBOTDATA_KEY` variable to let it send recordings to your Team server; the AI cannot choose
+another address. A Team server has its own, larger MCP server at `/mcp`.
+
 ## Layout
 
 | Path | Contents |

@@ -476,6 +476,25 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0 if all(v == "sent" for v in res.values()) else 1
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """Started by an AI program: speaks MCP over stdin and stdout."""
+    from robotdata_sdk.agent_server import serve
+
+    root = Path(args.folder)
+    if not root.is_dir():
+        print(f"error: no folder {root}", file=sys.stderr)
+        return 2
+    if bool(args.server) != bool(args.dataset):
+        print("error: --server and --dataset go together", file=sys.stderr)
+        return 2
+    try:
+        serve(root, server=args.server, dataset=args.dataset, key_env=args.key_env)
+    except ImportError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def cmd_todo(args: argparse.Namespace) -> int:
     print(f"robotdata {args.command}: not implemented yet (planned for a later milestone)",
           file=sys.stderr)
@@ -597,6 +616,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="environment variable holding the key (default ROBOTDATA_KEY)")
         x.add_argument("--key-file", help="file holding the key")
         x.add_argument("--insecure", action="store_true", help="allow http:// to a remote host")
+
+    mc = sub.add_parser("mcp", help="let an AI program work with the archives in a folder")
+    mc.add_argument("folder", help="the only folder the AI may touch")
+    mc.add_argument("--server", help="Team server the AI may send to and copy from")
+    mc.add_argument("--dataset", help="server dataset id")
+    mc.add_argument("--key-env", default="ROBOTDATA_KEY",
+                    help="environment variable holding the server key (default ROBOTDATA_KEY)")
+    mc.set_defaults(func=cmd_mcp)
 
     for name in ("watch",):
         t = sub.add_parser(name, help="not implemented yet")

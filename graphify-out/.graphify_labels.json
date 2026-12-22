@@ -3,7 +3,6 @@
   "5": "M2 acceptance tests (C05-C07, C10)",
   "6": "CI workflow",
   "9": "Recorder acceptance tests (C01, C02, C08)",
-  "11": "Snapshot verification and diff",
   "17": "Gymnasium wrapper tests",
   "24": "Adapters package",
   "26": "Project root",
