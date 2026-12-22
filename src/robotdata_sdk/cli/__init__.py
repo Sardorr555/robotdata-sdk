@@ -414,6 +414,68 @@ def cmd_sync(args: argparse.Namespace) -> int:
         client.close()
 
 
+def _server_key(args: argparse.Namespace) -> str | None:
+    import os
+
+    if args.key_file:
+        return Path(args.key_file).read_text().strip() or None
+    return os.environ.get(args.key_env)
+
+
+def _no_key(args: argparse.Namespace) -> int:
+    print(f"error: no key (set ${args.key_env} or pass --key-file)", file=sys.stderr)
+    return 2
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    """Copy a published version from a Team server into a local folder."""
+    from robotdata_sdk import RunError, SnapshotUnavailable
+    from robotdata_sdk.remote import RemoteDataset, ServerError
+    from robotdata_sdk.sync import Transient
+
+    key = _server_key(args)
+    if not key:
+        return _no_key(args)
+
+    def show(done: int, total: int) -> None:
+        end = "\n" if done == total else ""
+        print(f"\r{done / 1e6:.1f} of {total / 1e6:.1f} MB", end=end, flush=True)
+
+    try:
+        ds = RemoteDataset(args.server, args.dataset, key, cache=args.path,
+                           allow_insecure=args.insecure)
+        snap = ds.pull(args.snapshot, progress=show)
+        ds.check(snap)
+        if args.prune:
+            print(f"freed {ds.prune() / 1e6:.1f} MB")
+    except (ValueError, ServerError, SnapshotUnavailable, RunError, Transient) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    counts = ", ".join(f"{k} {v}" for k, v in snap.manifest["counts"].items())
+    print(f"{snap.id} is in {ds.root}: {counts}")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Send training reports that could not be delivered while the run was going on."""
+    from robotdata_sdk.remote import RemoteDataset
+
+    key = _server_key(args)
+    if not key:
+        return _no_key(args)
+    try:
+        ds = RemoteDataset.open_cache(args.path, key, allow_insecure=args.insecure)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    res = ds.send_reports(args.run, timeout=args.timeout)
+    for name, state in res.items():
+        print(f"{name}: {state}")
+    if not res:
+        print("no server runs in this folder")
+    return 0 if all(v == "sent" for v in res.values()) else 1
+
+
 def cmd_todo(args: argparse.Namespace) -> int:
     print(f"robotdata {args.command}: not implemented yet (planned for a later milestone)",
           file=sys.stderr)
@@ -515,6 +577,26 @@ def build_parser() -> argparse.ArgumentParser:
     sy.add_argument("--once", action="store_true", help="one pass, then exit")
     sy.add_argument("--insecure", action="store_true", help="allow http:// to a remote host")
     sy.set_defaults(func=cmd_sync)
+
+    pu = sub.add_parser("pull", help="copy a published version from a Team server")
+    pu.add_argument("path", help="folder for the copy")
+    pu.add_argument("--server", required=True, help="https://team.example.com")
+    pu.add_argument("--dataset", required=True, help="server dataset id")
+    pu.add_argument("--snapshot", help="version id (default: the current one)")
+    pu.add_argument("--prune", action="store_true",
+                    help="then delete episodes no readable version in the folder needs")
+    pu.set_defaults(func=cmd_pull)
+
+    rp = sub.add_parser("report", help="send training reports left over from an outage")
+    rp.add_argument("path", help="the cache folder")
+    rp.add_argument("run", nargs="?", help="only this run")
+    rp.add_argument("--timeout", type=float, default=600)
+    rp.set_defaults(func=cmd_report)
+    for x in (pu, rp):
+        x.add_argument("--key-env", default="ROBOTDATA_KEY",
+                       help="environment variable holding the key (default ROBOTDATA_KEY)")
+        x.add_argument("--key-file", help="file holding the key")
+        x.add_argument("--insecure", action="store_true", help="allow http:// to a remote host")
 
     for name in ("watch",):
         t = sub.add_parser(name, help="not implemented yet")

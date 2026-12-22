@@ -55,5 +55,26 @@ at least `Retry-After`).
 7. `202` means the upload is complete. The server then checks the files (`validating`) and the
    episode becomes `ready` or `quarantined`; the client does not need to wait for that.
 
+## Calls used by a trainer
+
+A **trainer key** reads published versions and writes to the runs it opened.
+`Dataset.connect` (`robotdata_sdk.remote`) uses:
+
+| Call | Body | Answers |
+|---|---|---|
+| `GET /datasets/{d}/snapshots/latest`, `GET /snapshots/{s}` | – | id, status, `manifest_sha256`; `404 NO_LATEST` |
+| `GET /snapshots/{s}/manifest` | – | the manifest's exact bytes; `410 SNAPSHOT_UNAVAILABLE` after a revocation |
+| `GET /snapshots/{s}/episodes?cursor=` | – | `items: [{episode_id, meta, manifest, manifest_sha256}]`, `schemas: {"source/hash": schema}`, `next_cursor` |
+| `GET /episodes/{e}/streams/{s}/parts/{n}` | – | part bytes |
+| `POST /datasets/{d}/runs` | name, mode, seed, snapshot_id, policy_id, code_ref, config | `201` with the run id |
+| `PUT /runs/{r}/epochs/{k}` | `{}`, `{"accept_snapshot_id"}` or `{"offline_snapshot_id"}` | the version fixed for the epoch and its status; repeating returns the same one |
+| `POST /runs/{r}/confirmations` | `items: [{kind: read or step, number, epoch, attempt, samples, status, metrics}]` | all or nothing; an item seen before is accepted if it is identical, else `409` |
+| `PUT /runs/{r}/epochs/{k}/result` | metrics, checkpoint, checkpoint_sha256 | `409 RESULT_CONFLICT` for another result |
+| `POST /runs/{r}/resume` | after_step, after_read, epoch, attempt | opens that attempt; later confirmations no longer count |
+
+`offline_snapshot_id` states which version was really read when the server was out of reach at the
+epoch boundary; it must be one the run had already used. Step and read numbers come from the run's
+journal, so delivering the journal again repeats the same calls.
+
 Not yet synced: external media streams referenced in place (imported videos); those episodes
 are skipped with `STREAMS_NOT_SYNCED`.

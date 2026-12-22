@@ -21,6 +21,7 @@ other episodes keep flowing. Local data is never deleted to make room.
 
 from __future__ import annotations
 
+import http.client
 import json
 import random
 import shutil
@@ -99,7 +100,34 @@ class Http:
                 raise Transient(f"HTTP {e.code} {payload.get('code', '')}",
                                 float(ra) if ra and ra.isdigit() else None) from None
             return e.code, payload
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            raise Transient(f"network: {e}") from None
+
+    def fetch(self, path: str, sink: Callable[[bytes], Any] | None = None) -> tuple[int, bytes]:
+        """GET raw bytes: returned, or passed to ``sink`` block by block. Error bodies are
+        returned."""
+        req = urllib.request.Request(self.base + path, headers={
+            "Authorization": f"Bearer {self.key}", "User-Agent": f"robotdata-sdk/{__version__}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if sink is None:
+                    return resp.status, resp.read()
+                want = resp.headers.get("Content-Length")
+                got = 0
+                while block := resp.read(1 << 18):
+                    sink(block)
+                    got += len(block)
+                if want is not None and got != int(want):
+                    raise Transient("network: the answer was cut off")
+                return resp.status, b""
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            if e.code == 429 or e.code >= 500:
+                ra = e.headers.get("Retry-After")
+                raise Transient(f"HTTP {e.code}",
+                                float(ra) if ra and ra.isdigit() else None) from None
+            return e.code, body
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
             raise Transient(f"network: {e}") from None
 
 

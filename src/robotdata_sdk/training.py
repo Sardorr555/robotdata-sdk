@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import warnings
 from collections.abc import Iterator
@@ -35,7 +36,14 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pyarrow.parquet as pq
 
-from robotdata_sdk._util import canonical_json, read_json, sha256_bytes, sha256_file, utc_now_iso
+from robotdata_sdk._util import (
+    atomic_write_json,
+    canonical_json,
+    read_json,
+    sha256_bytes,
+    sha256_file,
+    utc_now_iso,
+)
 from robotdata_sdk._version import __version__
 from robotdata_sdk.quality import mask_hash, target_mask
 from robotdata_sdk.schema import SourceSchema
@@ -86,7 +94,7 @@ def _build_index(ds: Dataset, snap: Snapshot, split: str) -> _Index:
     for row in snap.rows_for(split):
         ep = ds.episode(row["episode_id"])
         if schema is None:
-            schema = ds.schema_for(ep.meta["source_id"])
+            schema = ds.schema_for(ep.meta["source_id"], ep.meta["schema_hash"])
         table = ep.read(columns=["seq", "t_ns", "action_sent", "action_source", "intervention"])
         t = np.asarray(table["t_ns"].to_pylist(), dtype=np.int64)
         seqs = table["seq"].to_pylist()
@@ -110,7 +118,8 @@ def _build_index(ds: Dataset, snap: Snapshot, split: str) -> _Index:
 
 def _any_schema(ds: Dataset, snap: Snapshot) -> SourceSchema | None:
     for r in snap.rows:
-        return ds.schema_for(ds.episode(r["episode_id"]).meta["source_id"])
+        meta = ds.episode(r["episode_id"]).meta
+        return ds.schema_for(meta["source_id"], meta["schema_hash"])
     return None
 
 
@@ -262,7 +271,8 @@ class TrainingRun:
     def __init__(self, ds: Dataset, run_id: str, *, mode: str = "fixed", seed: int = 0,
                  snapshot_id: str | None = None, resume: bool = False,
                  auto_publish: bool = True, config: dict[str, Any] | None = None,
-                 code_ref: str | None = None, split: str = "train"):
+                 code_ref: str | None = None, split: str = "train",
+                 _info: dict[str, Any] | None = None):
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         self.ds = ds
@@ -275,29 +285,33 @@ class TrainingRun:
         self._view: EpochView | None = None
         self._positions: dict[str, int] = {}
         self._confirmed_in_epoch: int = 0
-        self._steps = 0
+        self._steps = 0  # optimizer steps, skipped ones included: numbers used in the journal
+        self._reads = 0
+        self._resume_epoch: int | None = None
+        self._resume_snapshot: str | None = None
+        self._resume_position = 0
+        self._epoch_snapshots: dict[int, str] = {}
+        self._next_epoch = 0
+        self.resumed = resume
         if (self.dir / "run.json").exists():
             if not resume:
                 raise RunError(f"run {run_id} already exists; pass resume=True to continue it")
             self.info = read_json(self.dir / "run.json")
             if self.info["mode"] != mode or self.info["seed"] != seed:
                 raise RunError("resume must use the same mode and seed as the original run")
+            _cut_torn_line(self.journal_path)
             self._restore()
         else:
             if resume:
                 raise RunError(f"run {run_id} does not exist")
-            self.dir.mkdir(parents=True)
+            self.dir.mkdir(parents=True, exist_ok=True)  # a start cut off before run.json
             cfg = config or {}
             self.info = {"run_id": run_id, "mode": mode, "seed": seed, "config": cfg,
                          "config_hash": sha256_bytes(canonical_json(cfg)), "code_ref": code_ref,
                          "sdk_version": __version__, "created_at": utc_now_iso(),
-                         "pinned_snapshot_id": snapshot_id}
-            (self.dir / "run.json").write_text(json.dumps(self.info, indent=2))
+                         "pinned_snapshot_id": snapshot_id, **(_info or {})}
+            atomic_write_json(self.dir / "run.json", self.info)
             self._event("run_start", mode=mode, seed=seed, snapshot_id=snapshot_id)
-            self._resume_epoch: int | None = None
-            self._resume_snapshot: str | None = None
-            self._resume_position = 0
-            self._epoch_snapshots: dict[int, str] = {}
         self.mode = mode
         self.seed = seed
 
@@ -325,7 +339,17 @@ class TrainingRun:
         return [json.loads(line) for line in self.journal_path.read_text().splitlines() if line]
 
     def _read(self, epoch: int, ids: list[str]) -> None:
-        self._event("read", epoch=epoch, n=len(ids), ranges=_ranges(ids))
+        self._event("read", epoch=epoch, number=self._reads, n=len(ids), ranges=_ranges(ids))
+        self._reads += 1
+
+    @property
+    def next_epoch(self) -> int:
+        """The epoch to continue from: ``for epoch in range(run.next_epoch, epochs)``."""
+        return self._next_epoch
+
+    def _check(self, snap: Snapshot) -> None:
+        """Raise SnapshotUnavailable unless every file of the version is here and intact."""
+        require_available(self.ds, snap)
 
     # -- snapshot choice -----------------------------------------------------
     def _first_snapshot(self) -> Snapshot | None:
@@ -392,7 +416,7 @@ class TrainingRun:
             self._drop_pending("new epoch")
         snap = self._choose(epoch)
         try:
-            require_available(self.ds, snap)
+            self._check(snap)
         except SnapshotUnavailable as e:
             self._event("read_paused", epoch=epoch, snapshot_id=snap.id, problems=e.problems)
             raise
@@ -410,6 +434,7 @@ class TrainingRun:
         self._confirmed_in_epoch = position
         self._view = EpochView(self, epoch, snap, index, order, position)
         self._resume_epoch = None
+        self._next_epoch = epoch
         return self._view
 
     def report(self, ids: list[str], result: Any = None) -> None:
@@ -431,8 +456,9 @@ class TrainingRun:
             # a cancelled step confirms nothing and does not move the restore position
             dropped = self._pending + ids
             self._pending = []
-            self._event("step_skipped", epoch=self._view.epoch, n=len(dropped),
-                        ranges=_ranges(dropped))
+            self._steps += 1
+            self._event("step_skipped", epoch=self._view.epoch, step=self._steps,
+                        n=len(dropped), ranges=_ranges(dropped))
             return
         if not step:
             self._pending.extend(ids)
@@ -446,7 +472,9 @@ class TrainingRun:
         self._advance(confirmed)
         self._event("used", epoch=self._view.epoch, step=self._steps, n=len(used),
                     masked=len(confirmed) - len(used), ranges=_ranges(used),
-                    position=self._confirmed_in_epoch, metrics=_get(result, "metrics", None))
+                    position=self._confirmed_in_epoch,
+                    metrics=_numbers(_get(result, "metrics", None)),
+                    **({"batch": _ranges(confirmed)} if len(used) < len(confirmed) else {}))
 
     def _advance(self, ids: list[str]) -> None:
         if ids:
@@ -464,7 +492,8 @@ class TrainingRun:
         if self._view is None:
             raise RunError("checkpoint() outside an epoch")
         entry = {"epoch": self._view.epoch, "position": self._confirmed_in_epoch,
-                 "snapshot_id": self._view.snapshot_id, **_ckpt(path)}
+                 "snapshot_id": self._view.snapshot_id, "step": self._steps,
+                 "reads": self._reads, **_ckpt(path)}
         self._event("checkpoint", **entry)
         return entry
 
@@ -476,14 +505,17 @@ class TrainingRun:
             self._drop_pending("epoch ended before an optimizer step")
         self._event("epoch_end", epoch=epoch, snapshot_id=self._view.snapshot_id,
                     position=self._confirmed_in_epoch, samples=len(self._view.order),
-                    metrics=metrics, **_ckpt(checkpoint))
+                    metrics=_numbers(metrics), step=self._steps, reads=self._reads,
+                    **_ckpt(checkpoint))
         self._view = None
+        self._next_epoch = epoch + 1
 
     def eval_batches(self, batch_size: int = 32) -> Iterator[Batch]:
         """Validation samples of the run's first snapshot: fixed for the whole run."""
         first = self._first_snapshot()
         if first is None:
             raise RunError("start an epoch first")
+        self._check(first)
         index = _build_index(self.ds, first, "validation")
         reader = SampleReader(self.ds.root, index.ids, index.mask, index.schema)
         for start in range(0, len(reader), batch_size):
@@ -497,7 +529,7 @@ class TrainingRun:
         events = self.events()
         cut = _rollback_cuts(events)
         for i, e in enumerate(events):
-            if e["event"] == "used" and not _rolled_back(i, e, cut):
+            if e["event"] == "used" and not _rolled_back(i, cut):
                 for sid in _expand(e["ranges"]):
                     used[sid] = used.get(sid, 0) + 1
         return {"samples": len(used), "uses": sum(used.values()), "by_id": used}
@@ -505,42 +537,90 @@ class TrainingRun:
     # -- resume ----------------------------------------------------------------
     def _restore(self) -> None:
         events = self.events()
-        begins = {e["epoch"]: e for e in events if e["event"] == "epoch_begin"}
-        ended = {e["epoch"] for e in events if e["event"] == "epoch_end"}
-        self._epoch_snapshots = {k: v["snapshot_id"] for k, v in begins.items()}
-        self._resume_epoch = None
-        self._resume_snapshot = None
-        self._resume_position = 0
-        open_epochs = [k for k in begins if k not in ended]
-        if not open_epochs:
+        for e in events:
+            if e["event"] == "epoch_begin":
+                self._epoch_snapshots[e["epoch"]] = e["snapshot_id"]
+            if e["event"] in ("used", "step_skipped"):
+                self._steps = e.get("step", self._steps + 1)
+            elif e["event"] == "read":
+                self._reads = e.get("number", self._reads) + 1
+            elif e["event"] == "rollback":
+                self._steps, self._reads = e.get("step", self._steps), e.get("reads", self._reads)
+        at = max((i for i, e in enumerate(events)
+                  if e["event"] in ("epoch_begin", "epoch_end", "rollback")), default=None)
+        if at is None:
             return
-        epoch = max(open_epochs)
-        begin_idx = max(i for i, e in enumerate(events)
-                        if e["event"] == "epoch_begin" and e["epoch"] == epoch)
-        tail = events[begin_idx:]
-        position = begins[epoch].get("position", 0)
-        used = [e for e in tail if e["event"] == "used"]
-        if used:
-            position = used[-1]["position"]  # position of the last confirmed batch
-        snap = load(self.ds, begins[epoch]["snapshot_id"])
-        require_available(self.ds, snap)  # first check the hashes
+        last = events[at]
+        if last["event"] == "epoch_end":
+            self._next_epoch = last["epoch"] + 1
+            return
+        epoch = self._next_epoch = last["epoch"]
+        if last["event"] == "rollback":
+            position, snap_id = last["to_position"], self._epoch_snapshots.get(epoch)
+        else:
+            position, snap_id = last.get("position", 0), last["snapshot_id"]
+            used = [e for e in events[at:] if e["event"] == "used"]
+            if used:
+                position = used[-1]["position"]  # position of the last confirmed batch
+        if snap_id is None:
+            return  # went back to an epoch that had not started
+        snap = load(self.ds, snap_id)
+        self._check(snap)  # first check the hashes
         self._resume_epoch = epoch
         self._resume_snapshot = snap.id
         self._resume_position = position
         self._event("resume", epoch=epoch, snapshot_id=snap.id, position=position)
-        self._steps = sum(1 for e in events if e["event"] == "used")
 
-    def resume_from_checkpoint(self) -> None:
-        """Roll back confirmations made after the last checkpoint of the open epoch."""
+    def resume_from_checkpoint(self) -> dict[str, Any] | None:
+        """The trainer restored the last saved weights: confirmations made after them no longer
+        count. Restore points are ``checkpoint()`` and ``end_epoch(checkpoint=...)``. Returns
+        the restore point, with the path and hash given when it was recorded; None if no
+        weights were ever saved: then the run starts from its beginning."""
         events = self.events()
-        ck = [e for e in events if e["event"] == "checkpoint"]
-        if not ck:
-            raise RunError("no checkpoint recorded")
-        last = ck[-1]
-        self._event("rollback", epoch=last["epoch"], to_position=last["position"])
-        self._resume_epoch = last["epoch"]
-        self._resume_snapshot = last["snapshot_id"]
-        self._resume_position = last["position"]
+        at = max((i for i, e in enumerate(events) if e["event"] == "checkpoint"
+                  or (e["event"] == "epoch_end" and e.get("checkpoint"))), default=None)
+        if at is None:
+            at = -1
+            ck = {"event": "checkpoint", "epoch": min(self._epoch_snapshots, default=0),
+                  "position": 0, "step": 0, "reads": 0}
+        else:
+            ck = events[at]
+        ended = ck["event"] == "epoch_end"
+        epoch, position = (ck["epoch"] + 1, 0) if ended else (ck["epoch"], ck["position"])
+        self._steps, self._reads = ck.get("step", self._steps), ck.get("reads", self._reads)
+        self._pending, self._view = [], None
+        self._event("rollback", epoch=epoch, to_position=position, after_event=at,
+                    step=self._steps, reads=self._reads)
+        self._next_epoch = epoch
+        self._resume_snapshot = self._epoch_snapshots.get(epoch)
+        self._resume_epoch = epoch if self._resume_snapshot else None
+        self._resume_position = position if self._resume_snapshot else 0
+        return ck if at >= 0 else None
+
+
+def _cut_torn_line(path: Path) -> None:
+    """A power cut can leave half a line at the end; it was never acknowledged."""
+    if not path.exists():
+        return
+    data = path.read_bytes()
+    if data and not data.endswith(b"\n"):
+        with open(path, "r+b") as f:
+            f.truncate(data.rfind(b"\n") + 1)
+
+
+def _numbers(metrics: Any) -> dict[str, float] | None:
+    """Plain finite floats from python, numpy or torch scalars; anything else is left out."""
+    if not metrics:
+        return None
+    out = {}
+    for k, v in dict(metrics).items():
+        try:
+            x = float(v.item() if hasattr(v, "item") else v)  # .item(): no autograd warning
+        except (TypeError, ValueError, RuntimeError):
+            continue
+        if math.isfinite(x):
+            out[str(k)] = x
+    return out or None
 
 
 def _get(result: Any, name: str, default: Any) -> Any:
@@ -584,11 +664,17 @@ def _expand(ranges: dict[str, list[list[int]]]) -> list[str]:
     return [sample_id(ep, s) for ep, rs in ranges.items() for a, b in rs for s in range(a, b + 1)]
 
 
-def _rollback_cuts(events: list[dict[str, Any]]) -> list[tuple[int, int, int]]:
-    """(event index, epoch, position) of each rollback."""
-    return [(i, e["epoch"], e["to_position"]) for i, e in enumerate(events)
-            if e["event"] == "rollback"]
+def _rollback_cuts(events: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    """Event ranges taken back by a rollback: everything between the restore point and it."""
+    out = []
+    for i, e in enumerate(events):
+        if e["event"] == "rollback":
+            at = e.get("after_event")
+            if at is None:  # journals written before after_event existed
+                at = max(j for j in range(i) if events[j]["event"] == "checkpoint")
+            out.append((at, i))
+    return out
 
 
-def _rolled_back(i: int, e: dict[str, Any], cuts: list[tuple[int, int, int]]) -> bool:
-    return any(i < ci and e["epoch"] == ep and e.get("position", 0) > pos for ci, ep, pos in cuts)
+def _rolled_back(i: int, cuts: list[tuple[int, int]]) -> bool:
+    return any(a < i < b for a, b in cuts)

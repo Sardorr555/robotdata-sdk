@@ -116,9 +116,34 @@ robotdata publish ./runs       # new snapshot if anything changed
 robotdata snapshots ./runs --history
 ```
 
+### Train on versions from a Team server
+
+```python
+ds = Dataset.connect("https://team.example.com", "<dataset id>", cache="./cache")
+with ds.training_run("experiment-7", mode="follow_latest", policy_id="pick-v4",
+                     resume="auto") as run:
+    if run.resumed:
+        point = run.resume_from_checkpoint()    # load point["checkpoint"]; None: no weights yet
+    for epoch in range(run.next_epoch, 5):
+        ...                                     # exactly the loop above
+```
+
+The key comes from `ROBOTDATA_KEY` (a trainer key from the web app). Versions are copied into the
+cache, checked by SHA-256 and shared between runs, so only new files are downloaded. Reads, steps
+and metrics are written to a journal on disk and delivered in the background: training never waits
+for the network. If the server is away at an epoch boundary, the run goes on with the version it
+has and says so; `robotdata report ./cache` delivers what is left after the process ended. If a
+version was revoked, reading stops with `SnapshotUnavailable`.
+
+After a crash, start the same script again: `run.resume_from_checkpoint()` returns the last saved
+weights and takes the steps made after them out of the history. A complete script is
+[examples/train_remote.py](examples/train_remote.py). With several GPU processes, let one of them own the run.
+
+`robotdata pull ./cache --server ... --dataset ...` makes the same copy without training.
+
 `fixed` keeps one snapshot for the whole run. Micro-batches are passed as
 `run.report(ids, {"optimizer_step": False})`, a cancelled step as `{"skipped": True}`.
-`ds.training_run(..., resume=True)` continues an interrupted epoch on the same snapshot and order.
+`ds.training_run(..., resume=True)` (or `"auto"` on a server dataset) continues an interrupted epoch on the same snapshot and order.
 
 ## Layout
 

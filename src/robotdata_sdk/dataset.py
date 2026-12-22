@@ -91,6 +91,17 @@ class Dataset:
     def open(cls, path: str | Path) -> Dataset:
         return cls(path)
 
+    @staticmethod
+    def connect(server: str, dataset_id: str, key: str | None = None, *,
+                cache: str | Path | None = None, allow_insecure: bool = False):
+        """A dataset on a Team server, read through a local cache (see remote.py).
+
+        The key (trainer or researcher) may come from the ROBOTDATA_KEY variable."""
+        from robotdata_sdk.remote import RemoteDataset
+
+        return RemoteDataset(server, dataset_id, key, cache=cache,
+                             allow_insecure=allow_insecure)
+
     dataset_id = "default"
 
     # -- quality (spec §11) --------------------------------------------------
@@ -180,9 +191,18 @@ class Dataset:
             raise KeyError(episode_id)
         return Episode(self, episode_id)
 
-    def schema_for(self, source_id: str) -> SourceSchema | None:
+    def schema_for(self, source_id: str, schema_hash: str | None = None) -> SourceSchema | None:
+        """The source's current schema, or the one with ``schema_hash`` (sources keep the
+        schemas of their older attempts)."""
         p = self.layout.schema_file(source_id)
-        return SourceSchema.load(p) if p.exists() else None
+        if schema_hash is None:
+            return SourceSchema.load(p) if p.exists() else None
+        for cand in (p, p.with_name(f"schema-{schema_hash[:12]}.json")):
+            if cand.exists():
+                s = SourceSchema.load(cand)
+                if s.schema_hash == schema_hash:
+                    return s
+        return None
 
     # -- verification ------------------------------------------------------
     def check_episode(self, episode_id: str) -> EpisodeCheck:

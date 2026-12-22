@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 
 SNAPSHOT_VERSION = 1
 IDENTITY_TRANSFORM = sha256_bytes(b"identity")
+REMOTE_MARKER = "remote.json"  # the folder is a copy of a server dataset (see remote.py)
 SAMPLING = "uniform_without_replacement"
 
 
@@ -282,6 +283,8 @@ def publish(ds: Dataset, *, reason: str = "auto", author: str | None = None,
             transform_hash: str = IDENTITY_TRANSFORM,
             normalization_hash: str | None = None) -> PublishResult:
     """Collect eligible attempts and publish a snapshot; move ``latest`` if it changed."""
+    if (ds.root / REMOTE_MARKER).exists():
+        raise PublishError("this folder is a copy of a server dataset; publish on the server")
     rule = rule or ds.rule
     sdir = _snap_dir(ds)
     with _Lock(sdir / ".publish.lock"):
