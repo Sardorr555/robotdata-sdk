@@ -572,7 +572,10 @@ def recover_incomplete(layout: Layout, source_id: str | None = None) -> list[str
             parts_dir = layout.episode_dir(ep_id) / "parts"
             if parts_dir.exists():
                 for tmp in parts_dir.glob(".*.tmp"):  # steps and video alike
-                    tmp.unlink(missing_ok=True)
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except PermissionError:  # Windows: a virus scanner may still hold it
+                        pass
             meta.update(status="incomplete", end_reason="crashed", outcome="unknown",
                         reason_code="MISSING_PART")
             atomic_write_json(ep_file, meta)

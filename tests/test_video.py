@@ -1,7 +1,10 @@
 """Cameras: recording next to the steps, time, losses, reading, training, export (spec §08)."""
 
 import json
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -210,18 +213,29 @@ def test_changed_video_is_found(tmp_path):
 
 
 def test_crash_keeps_finished_parts(tmp_path):
-    rec = Recorder.local(tmp_path / "a", "s", SCHEMA, cameras={"top": Camera()})
-    ep = rec.start_episode("pick", mode="demonstration")
-    for i in range(10):
-        rec.try_log(step(i), t_ns=i * MS)
-        rec.try_log_frame("top", image(i), t_ns=i * MS)
-    rec.flush()
-    assert rec.status().frames["top"]["durable"] == 10
-    rec.try_log_frame("top", image(11), t_ns=11 * MS)
-    time.sleep(0.3)
-    again = Recorder.local(tmp_path / "a", "s", SCHEMA)          # the process is gone
-    assert again.recovered == [ep]
+    # a process of its own that really dies: Windows does not let go of open files otherwise
+    r = subprocess.run([sys.executable, "-c", """
+import os, sys, time
+from robotdata_sdk import Camera, Recorder
+from tests.test_video import MS, SCHEMA, image, step
+rec = Recorder.local(sys.argv[1], "s", SCHEMA, cameras={"top": Camera()})
+ep = rec.start_episode("pick", mode="demonstration")
+for i in range(10):
+    rec.try_log(step(i), t_ns=i * MS)
+    rec.try_log_frame("top", image(i), t_ns=i * MS)
+rec.flush()
+assert rec.status().frames["top"]["durable"] == 10
+rec.try_log_frame("top", image(11), t_ns=11 * MS)
+time.sleep(0.3)
+print(ep, flush=True)
+os._exit(3)
+""", str(tmp_path / "a")], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+    assert r.returncode == 3, r.stderr
+    ep = r.stdout.strip()
     parts = tmp_path / "a" / "episodes" / ep / "parts"
+    assert list(parts.glob(".*"))                             # the part it was writing
+    again = Recorder.local(tmp_path / "a", "s", SCHEMA)
+    assert again.recovered == [ep]
     assert not list(parts.glob(".*")) and (parts / "cam.top-000000.mp4").exists()
     again.close()
 
