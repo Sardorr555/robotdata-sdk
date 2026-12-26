@@ -66,6 +66,7 @@ class AutoRecorder:
         self.kwargs = episode_kwargs
         self.episode_ids: list[str] = []
         self._ring: deque[tuple[int, dict[str, Any]]] = deque()
+        self._frames: deque[tuple[int, str, Any]] = deque()
         self._open = False
         self._t0 = 0
         self._above_since: int | None = None
@@ -103,6 +104,7 @@ class AutoRecorder:
         self.rec.end_episode(outcome="unknown", end_reason=end_reason)
         self._open = False
         self._ring.clear()
+        self._frames.clear()
         self._above_since = None
         self._still_since = None
 
@@ -128,6 +130,10 @@ class AutoRecorder:
                     for t, s in backlog:
                         result = self._log(s, t)
                     self._ring.clear()
+                    for t, cam, image in self._frames:
+                        if t >= self._t0:
+                            self.rec.try_log_frame(cam, image, t_ns=t - self._t0)
+                    self._frames.clear()
                     self._still_since = None
                     return result
             else:
@@ -142,6 +148,18 @@ class AutoRecorder:
         else:
             self._still_since = None
         return result
+
+    def frame(self, camera: str, image: Any, t_ns: int) -> str:
+        """A camera frame of the same stream, on the clock of ``sample``. Before the start the
+        last second and a bit is kept in memory, like the steps."""
+        if self._open:
+            return self.rec.try_log_frame(camera, image, t_ns=t_ns - self._t0)
+        if isinstance(self.profile, MotionProfile):
+            self._frames.append((t_ns, camera, np.array(image, copy=True)))
+            keep = int((self.profile.preroll_s + self.profile.start_hold_s) * NS)
+            while self._frames and self._frames[0][0] < t_ns - keep:
+                self._frames.popleft()
+        return "idle"
 
     def _segment(self, step: dict[str, Any], t_ns: int) -> str:
         if self._open and t_ns - self._t0 >= int(self.profile.seconds * NS):

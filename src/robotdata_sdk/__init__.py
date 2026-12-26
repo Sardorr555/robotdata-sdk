@@ -13,10 +13,12 @@ from robotdata_sdk.recorder import Recorder, RecorderStatus
 from robotdata_sdk.schema import FieldSpec, SchemaError, SourceSchema
 from robotdata_sdk.snapshots import PublishError, Snapshot, SnapshotUnavailable
 from robotdata_sdk.training import Batch, RunError, TrainingRun
+from robotdata_sdk.video import Camera
 
 __all__ = [
     "Admission",
     "Batch",
+    "Camera",
     "Dataset",
     "Episode",
     "EpisodeCheck",

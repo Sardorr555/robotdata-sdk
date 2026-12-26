@@ -82,6 +82,22 @@ def test_review_and_publish(tmp_path, mode):
     assert Dataset.open(tmp_path / "runs").admissions()  # nothing was revoked by a preview
 
 
+def test_an_ai_sees_the_cameras(tmp_path):
+    pytest.importorskip("av")
+    from tests.test_video import record as film
+    ep = film(tmp_path / "runs", cams=("top", "wrist"))
+
+    async def job(c, use):
+        r = await c.call_tool("view_episode", {"archive": "runs", "episode_id": ep, "frames": 3})
+        assert [x.type for x in r.content] == ["text", "image"]
+        facts = json.loads(r.content[0].text)
+        assert facts["cameras"]["top"]["frames"] == 30
+        r = await use("rules", archive="runs", required_cameras=["top", "left"])
+        assert r["rules"]["required_cameras"] == ["left", "top"]
+        assert (await use("view_episode", archive="runs", episode_id=ep, frames=0))["cameras"]
+    session(tmp_path, job)
+
+
 def test_export_and_import_back(tmp_path):
     record(tmp_path / "runs", n=2, steps=10)
 

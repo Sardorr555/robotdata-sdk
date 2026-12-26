@@ -18,7 +18,7 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from robotdata_sdk._util import (
     atomic_write_json,
@@ -37,6 +37,9 @@ from robotdata_sdk.storage import (
     write_manifest,
 )
 
+if TYPE_CHECKING:
+    from robotdata_sdk.video import Camera
+
 LogResult = Literal["accepted", "dropped"]
 DEFAULT_MAX_QUEUE = 4096
 
@@ -50,6 +53,7 @@ class _OpenEpisode:
     t_offset_ns: int = 0                     # caller's clock -> this episode's clock
     losses: list[dict[str, Any]] = field(default_factory=list)
     loss_open: dict[str, Any] | None = None
+    cams: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -65,6 +69,7 @@ class RecorderStatus:
     accepting: bool = True
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    frames: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 class Recorder:
@@ -75,7 +80,7 @@ class Recorder:
                  dataset_id: str = "default", session_id: str | None = None,
                  robot_id: str | None = None, sim_id: str | None = None,
                  quota_bytes: int | None = None, quota_warn: float = 0.80,
-                 quota_stop: float = 0.95):
+                 quota_stop: float = 0.95, cameras: dict[str, Camera] | None = None):
         self.layout = Layout(root)
         self.layout.init()
         self.source_id = source
@@ -113,6 +118,11 @@ class Recorder:
         self._last_start: dict[str, Any] | None = None
         self._episode: _OpenEpisode | None = None
         self._closed = False
+        self._cams: dict[str, Any] = {}
+        self._cam_info: dict[str, Camera] = {}
+        self._frames: dict[str, dict[str, int]] = {}
+        for name, cam in (cameras or {}).items():
+            self.add_camera(name, cam)
         self._writer = threading.Thread(target=self._run_writer, name="robotdata-writer",
                                         daemon=True)
         self._writer.start()
@@ -149,6 +159,30 @@ class Recorder:
 
         return AutoRecorder(self, profile or MotionProfile(), task=task, mode=mode,
                             **episode_kwargs)
+
+    def add_camera(self, name: str, camera: Camera | None = None) -> None:
+        """Record a camera next to the steps (needs the ``video`` extra)."""
+        from robotdata_sdk.video import CAMERA_RE, Camera, CameraWriter
+
+        if not CAMERA_RE.match(name):
+            raise ValueError("a camera name is up to 40 characters: a-z, 0-9 and _")
+        if name in self._cams:
+            raise ValueError(f"camera {name} is there already")
+        cam = camera or Camera()
+        self._cam_info[name] = cam
+        self._frames[name] = {"accepted": 0, "dropped": 0, "durable": 0}
+
+        def on_part(info: Any) -> None:
+            self._used_bytes += info.bytes
+            self._level_at = -1.0
+            if not info.stream_id.endswith(".idx"):
+                self._frames[name]["durable"] += info.rows
+
+        def on_error(text: str) -> None:
+            if len(self._errors) < 100:
+                self._errors.append(text)
+
+        self._cams[name] = CameraWriter(self.layout, self._journal, name, cam, on_part, on_error)
 
     def __enter__(self) -> Recorder:
         return self
@@ -252,6 +286,51 @@ class Recorder:
         self._q.put(("step", ep.meta["episode_id"], row))
         return "accepted"
 
+    def try_log_frame(self, camera: str, image: Any, t_ns: int | None = None, *,
+                      device_t_ns: int | None = None) -> LogResult:
+        """Queue one camera frame without blocking; encoding runs in its own thread.
+
+        ``image``: uint8 array (height, width, 3), or (height, width) for a gray camera, with
+        even sides. ``t_ns``: capture time on the clock of the steps; now if left out. A camera
+        with ``clock="device"`` passes its own time as ``device_t_ns``. A frame the encoder
+        cannot keep up with is "dropped" and leaves a visible hole. Frames from before the
+        episode are ignored."""
+        ep = self._episode
+        if ep is None:
+            raise RuntimeError("no open episode; call start_episode() first")
+        if camera not in self._cams:
+            raise KeyError(f"no camera {camera!r}; name it in Recorder(cameras=...)")
+        cam, w = self._cam_info[camera], self._cams[camera]
+        shape, gray = getattr(image, "shape", ()), cam.pixel_format == "gray"
+        if len(shape) not in ((2, 3) if gray else (3,)) or shape[0] % 2 or shape[1] % 2 or \
+                (len(shape) == 3 and shape[2] != (1 if gray else 3)) or \
+                str(image.dtype) != "uint8":
+            raise SchemaError(f"camera {camera}: need uint8 (height, width"
+                              f"{'' if gray else ', 3'}) with even sides, got {shape}")
+        if cam.clock == "device" and cam.offset_ns is not None:
+            if device_t_ns is None:
+                raise ValueError(f"camera {camera} uses its own clock: pass device_t_ns")
+            t_ns = int(device_t_ns) + cam.offset_ns
+        t = monotonic_ns() - ep.start_ns if t_ns is None else int(t_ns) - ep.t_offset_ns
+        if t < 0:
+            return "dropped"
+        st = ep.cams.setdefault(camera, {"next": 0, "dropped": 0, "last": -1,
+                                         "size": tuple(shape[:2])})
+        if st["size"] != tuple(shape[:2]):
+            raise SchemaError(f"camera {camera} changed its size within an episode")
+        number = st["next"]
+        st["next"] += 1
+        ok = t > st["last"] and ep.loss_open is None and self._storage_level() < self.quota_stop
+        if ok and w.offer(ep.meta["episode_id"], number, t, device_t_ns, image):
+            st["last"] = t
+            self._frames[camera]["accepted"] += 1
+            return "accepted"
+        if t <= st["last"] and len(self._warnings) < 100:
+            self._warnings.append(f"camera {camera}: a frame is not later than the one before")
+        st["dropped"] += 1
+        self._frames[camera]["dropped"] += 1
+        return "dropped"
+
     def log(self, step: dict[str, Any], t_ns: int | None = None) -> LogResult:
         return self.try_log(step, t_ns)
 
@@ -313,8 +392,12 @@ class Recorder:
             ep.loss_open["to_ns"] = None
             ep.losses.append(ep.loss_open)
             ep.loss_open = None
+        waits = []
+        for name in ep.cams:
+            waits.append(threading.Event())
+            self._cams[name].end(ep.meta["episode_id"], waits[-1])
         self._q.put(("end", ep.meta["episode_id"], outcome, end_reason, ep.next_seq, ep.dropped,
-                     ep.losses))
+                     ep.losses, ep.cams, waits))
         return ep.meta["episode_id"]
 
     def _episode_open(self) -> bool:
@@ -334,14 +417,17 @@ class Recorder:
             accepting=self._storage_level() < self.quota_stop,
             errors=list(self._errors),
             warnings=list(self._warnings),
+            frames={k: dict(v) for k, v in self._frames.items()},
         )
 
     def flush(self, timeout: float | None = 10.0) -> int:
         """Write everything queued so far to disk. Returns rows still pending (0 = done)."""
         self._check_open()
         done = threading.Event()
+        cams = [w.flush() for w in self._cams.values()]
         self._q.put(("flush", done))
-        done.wait(timeout)
+        for e in (done, *cams):
+            e.wait(timeout)
         return self._pending
 
     def close(self, timeout: float | None = 30.0) -> int:
@@ -352,12 +438,28 @@ class Recorder:
             self.end_episode(outcome="unknown", end_reason="closed")
         self._q.put(("stop",))
         self._writer.join(timeout)
+        for w in self._cams.values():
+            w.stop()
+        for w in self._cams.values():
+            w.join(timeout)
         self._closed = True
         self._journal.close()
         if self._errors:
             warnings.warn(f"robotdata writer reported {len(self._errors)} error(s); first: "
                           f"{self._errors[0]}", RuntimeWarning, stacklevel=2)
         return self._pending
+
+    def _describe(self, cams: dict[str, dict[str, Any]], parts: list[Any]
+                  ) -> list[dict[str, Any]]:
+        out = []
+        for name, st in cams.items():
+            cam = self._cam_info[name]
+            stored = sum(p.rows for p in parts if p.stream_id == f"cam.{name}")
+            out.append({"name": name, "codec": "h264", "width": st["size"][1],
+                        "height": st["size"][0], "fps": cam.fps, "frames": stored,
+                        "lost": st["next"] - stored, "clock": cam.clock,
+                        "offset_ns": cam.offset_ns, "synced": cam.synced})
+        return out
 
     def _check_open(self) -> None:
         if self._closed:
@@ -367,6 +469,24 @@ class Recorder:
     def _run_writer(self) -> None:
         writers: dict[str, PartWriter] = {}
         metas: dict[str, dict[str, Any]] = {}
+        closing: list[tuple] = []  # ended, but a camera is still encoding its last frames
+
+        def finish(block: bool) -> None:
+            for msg in list(closing):
+                _, ep_id, outcome, end_reason, seq_count, dropped, losses, cams, waits = msg
+                if not all(e.wait(None if block else 0) for e in waits):
+                    continue
+                closing.remove(msg)
+                parts = list(writers.pop(ep_id).parts)
+                for name in cams:
+                    parts += self._cams[name].results.pop(ep_id, [])
+                meta = metas.pop(ep_id)
+                meta.update(status="ready", outcome=outcome, end_reason=end_reason,
+                            ended_at_utc=utc_now_iso(), dropped_steps=dropped,
+                            loss_intervals=losses)
+                write_manifest(self.layout, meta, parts, seq_count, dropped,
+                               cameras=self._describe(cams, parts))
+                atomic_write_json(self.layout.episode_file(ep_id), meta)
 
         def write_part(ep_id: str) -> None:
             info = writers[ep_id].write()
@@ -398,23 +518,19 @@ class Recorder:
                     with self._pending_lock:
                         self._pending -= 1
                 elif msg[0] == "end":
-                    _, ep_id, outcome, end_reason, seq_count, dropped, losses = msg
-                    write_part(ep_id)
-                    meta = metas.pop(ep_id)
-                    meta.update(status="ready", outcome=outcome, end_reason=end_reason,
-                                ended_at_utc=utc_now_iso(), dropped_steps=dropped,
-                                loss_intervals=losses)
-                    write_manifest(self.layout, meta, writers.pop(ep_id).parts, seq_count,
-                                   dropped)
-                    atomic_write_json(self.layout.episode_file(ep_id), meta)
+                    write_part(msg[1])
+                    closing.append(msg)
                 elif msg[0] == "flush":
                     for ep_id in list(writers):
                         write_part(ep_id)
+                    finish(block=True)
                     msg[1].set()
                 elif msg[0] == "stop":
                     for ep_id in list(writers):
                         write_part(ep_id)
+                    finish(block=True)
                     return
+                finish(block=False)
                 for ep_id, w in writers.items():
                     if w.due(now):
                         write_part(ep_id)
@@ -455,7 +571,7 @@ def recover_incomplete(layout: Layout, source_id: str | None = None) -> list[str
         if meta.get("status") == "recording" and not layout.manifest_file(ep_id).exists():
             parts_dir = layout.episode_dir(ep_id) / "parts"
             if parts_dir.exists():
-                for tmp in parts_dir.glob(".*.tmp"):
+                for tmp in parts_dir.glob(".*.tmp"):  # steps and video alike
                     tmp.unlink(missing_ok=True)
             meta.update(status="incomplete", end_reason="crashed", outcome="unknown",
                         reason_code="MISSING_PART")

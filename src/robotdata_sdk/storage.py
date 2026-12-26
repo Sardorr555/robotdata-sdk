@@ -8,6 +8,7 @@ Archive layout (all paths in manifests are relative, so the folder can be moved)
       sources/<source_id>/schema.json
       episodes/<episode_id>/episode.json episode metadata and status
       episodes/<episode_id>/parts/steps-000000.parquet
+      episodes/<episode_id>/parts/cam.<camera>-000000.mp4 and .idx parts, see video.py
       episodes/<episode_id>/manifest.json  written once the episode is closed
       episodes/<episode_id>/manifest.sha256
 """
@@ -46,6 +47,11 @@ PART_MAX_SECONDS = 2.0
 PART_MAX_BYTES = 16 * 1024 * 1024
 
 
+def is_video_stream(stream_id: str) -> bool:
+    """`cam.<name>` holds MP4 parts; everything else (`cam.<name>.idx` too) is Parquet."""
+    return stream_id.startswith("cam.") and not stream_id.endswith(".idx")
+
+
 class Layout:
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -74,7 +80,8 @@ class Layout:
         return self.episode_dir(episode_id) / "manifest.sha256"
 
     def part_file(self, episode_id: str, stream_id: str, part_no: int) -> Path:
-        return self.episode_dir(episode_id) / "parts" / f"{stream_id}-{part_no:06d}.parquet"
+        ext = "mp4" if is_video_stream(stream_id) else "parquet"
+        return self.episode_dir(episode_id) / "parts" / f"{stream_id}-{part_no:06d}.{ext}"
 
     def rel(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()
@@ -246,11 +253,13 @@ def _approx_row_bytes(row: dict[str, Any]) -> int:
 
 def write_manifest(layout: Layout, episode: dict[str, Any], parts: list[PartInfo],
                    seq_count: int, dropped: int,
-                   streams: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                   streams: list[dict[str, Any]] | None = None,
+                   cameras: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Final, checksummed list of everything that makes up the episode.
 
     ``streams`` are external media referenced in place (e.g. imported MP4 files): each entry
-    carries its location, size and SHA-256 so a changed source is detected on verify."""
+    carries its location, size and SHA-256 so a changed source is detected on verify.
+    ``cameras`` describe the recorded ``cam.*`` parts: size, rate, frames, lost ones, clock."""
     manifest = {
         "manifest_version": 1,
         "episode_id": episode["episode_id"],
@@ -260,10 +269,12 @@ def write_manifest(layout: Layout, episode: dict[str, Any], parts: list[PartInfo
         "end_reason": episode.get("end_reason"),
         "outcome": episode.get("outcome"),
         "steps": {"seq_count": seq_count, "dropped": dropped,
-                  "rows": sum(p.rows for p in parts)},
+                  "rows": sum(p.rows for p in parts if p.stream_id == STEPS_STREAM)},
         "parts": [p.to_dict() for p in sorted(parts, key=lambda p: (p.stream_id, p.part_no))],
         "streams": sorted(streams or [], key=lambda s: s["stream_id"]),
     }
+    if cameras:
+        manifest["cameras"] = sorted(cameras, key=lambda c: c["name"])
     data = canonical_json(manifest)
     atomic_write_bytes(layout.manifest_file(episode["episode_id"]), data)
     atomic_write_bytes(layout.manifest_hash_file(episode["episode_id"]),

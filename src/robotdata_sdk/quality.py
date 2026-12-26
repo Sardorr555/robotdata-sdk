@@ -20,7 +20,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -59,9 +59,16 @@ class Rule:
     allowed_policies: tuple[str, ...] | None = None   # None: any declared policy
     corrections: str = "review"                       # "review" or "accept"
     accept_failures: bool = False                     # failed attempts excluded by default
+    required_cameras: tuple[str, ...] = ()            # without them an attempt goes to review
+    max_frame_age_ms: int = 50                        # older images are masked for training
+    max_frame_gap_ms: int = 1000                      # a longer hole goes to review
 
     def to_dict(self) -> dict[str, Any]:
-        return {"revision": self.revision,
+        video = {k: v for k, v, default in (  # left out when unused: older hashes stay valid
+            ("required_cameras", list(self.required_cameras), []),
+            ("max_frame_age_ms", self.max_frame_age_ms, 50),
+            ("max_frame_gap_ms", self.max_frame_gap_ms, 1000)) if v != default}
+        return {**video, "revision": self.revision,
                 "allowed_sources": list(self.allowed_sources) if self.allowed_sources else None,
                 "allowed_policies": list(self.allowed_policies) if self.allowed_policies else None,
                 "corrections": self.corrections, "accept_failures": self.accept_failures}
@@ -78,7 +85,10 @@ class Rule:
                    allowed_policies=tuple(d["allowed_policies"]) if d.get("allowed_policies")
                    else None,
                    corrections=d.get("corrections", "review"),
-                   accept_failures=bool(d.get("accept_failures", False)))
+                   accept_failures=bool(d.get("accept_failures", False)),
+                   required_cameras=tuple(sorted(d.get("required_cameras") or ())),
+                   max_frame_age_ms=int(d.get("max_frame_age_ms", 50)),
+                   max_frame_gap_ms=int(d.get("max_frame_gap_ms", 1000)))
 
 
 @dataclass
@@ -277,8 +287,7 @@ def evaluate(ds: Dataset, *, rule: Rule | None = None, schema_hash: str | None =
 def _evaluate_one(ds: Dataset, ep: Episode, rule: Rule, schema_hash: str | None,
                   revoked: set[str], groups: dict[str, str], file_state: str) -> Admission:
     origin = ep.meta.get("origin_id") or ep.episode_id
-    facts = episode_facts(ep.read(columns=FACT_COLUMNS), ep.meta) if file_state == "ready" \
-        else None
+    facts = facts_of(ep) if file_state == "ready" else None
     return admit(ep.meta, facts, rule, episode_id=ep.episode_id, file_state=file_state,
                  schema_hash=schema_hash, group_split=groups.get(origin),
                  revoked=ep.episode_id in revoked, manual=last_decision(ds, ep.episode_id))
@@ -297,13 +306,33 @@ class EpisodeFacts:
     actions_ok: bool            # every step but the final observation has an action
     corrections: bool           # an operator took over from the policy
     intervals: tuple[dict[str, int], ...] = ()
+    cameras: tuple[dict[str, Any], ...] = ()  # name, frames, lost, longest_gap_ms, synced
 
     def to_dict(self) -> dict[str, Any]:
-        return {**self.__dict__, "intervals": list(self.intervals)}
+        return {**self.__dict__, "intervals": list(self.intervals),
+                "cameras": list(self.cameras)}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> EpisodeFacts:
-        return cls(**{**d, "intervals": tuple(d.get("intervals", ()))})
+        return cls(**{**d, "intervals": tuple(d.get("intervals", ())),
+                      "cameras": tuple(d.get("cameras", ()))})
+
+
+def facts_of(ep: Episode) -> EpisodeFacts:
+    table = ep.read(columns=FACT_COLUMNS)
+    f = episode_facts(table, ep.meta)
+    return replace(f, cameras=tuple(camera_facts(ep, f.end_ns)))
+
+
+def camera_facts(ep: Episode, end_ns: int) -> list[dict[str, Any]]:
+    """What the frame index says about every camera; no picture is decoded."""
+    out = []
+    for name, v in ep.cameras.items():
+        edges = np.concatenate([[0], np.clip(v.t_ns, 0, None), [end_ns]]) if len(v.t_ns) \
+            else np.array([0, end_ns])
+        out.append({"name": name, "frames": len(v.t_ns), "lost": v.lost, "synced": v.synced,
+                    "longest_gap_ms": round(float(np.diff(edges).max()) / 1e6, 1)})
+    return out
 
 
 def episode_facts(table: pa.Table, meta: dict[str, Any]) -> EpisodeFacts:
@@ -371,6 +400,16 @@ def admit(meta: dict[str, Any], facts: EpisodeFacts | None, rule: Rule, *, episo
             soft.append("FAILED_ATTEMPT")
     elif failed:
         soft.append("FAILED_ATTEMPT")
+    seen = {c["name"]: c for c in facts.cameras}
+    for cam in (seen.get(n) for n in rule.required_cameras):
+        if cam is None or not cam["frames"]:
+            soft.append("CAMERA_MISSING")
+            continue
+        if not cam["synced"]:
+            soft.append("CLOCK_UNSYNCED")  # nobody knows which step a frame belongs to
+        if cam["longest_gap_ms"] > rule.max_frame_gap_ms:
+            soft.append("FRAMES_LOST")
+    soft = list(dict.fromkeys(soft))
     if meta.get("end_reason") == "segment":
         soft.append("TECHNICAL_SEGMENT")  # a 60 s cut says nothing about the task (spec §07)
 

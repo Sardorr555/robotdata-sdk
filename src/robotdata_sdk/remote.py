@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -362,7 +362,9 @@ class RemoteDataset(Dataset):
     def training_run(self, run_id: str, mode: str = "fixed", *, seed: int = 0,
                      snapshot: str | None = None, resume: bool | str = False,
                      policy_id: str | None = None, code_ref: str | None = None,
-                     config: dict[str, Any] | None = None, split: str = "train") -> RemoteRun:
+                     config: dict[str, Any] | None = None, split: str = "train",
+                     cameras: Iterable[str] = (),
+                     image_size: tuple[int, int] | None = None) -> RemoteRun:
         if not NAME.fullmatch(run_id):
             raise ValueError("a run name may hold latin letters, digits, dot, dash, underscore")
         if split != "train":
@@ -380,7 +382,7 @@ class RemoteDataset(Dataset):
                                "run_id": r["id"]}, "policy_id": policy_id}
         return RemoteRun(self, run_id, mode=mode, seed=seed, snapshot_id=snapshot,
                          resume=bool(resume), auto_publish=False, code_ref=code_ref,
-                         config=config, _info=info)
+                         config=config, cameras=cameras, image_size=image_size, _info=info)
 
     def send_reports(self, run_id: str | None = None, timeout: float = 600) -> dict[str, str]:
         """Deliver what earlier runs could not send. {run: "sent" or what went wrong}."""

@@ -239,7 +239,8 @@ def cmd_export(args: argparse.Namespace) -> int:
     try:
         rep = export_lerobot(args.archive, args.out, episode_ids=args.episode or None,
                              snapshot=args.snapshot, fps=args.fps,
-                             robot_type=args.robot_type, overwrite=args.overwrite)
+                             robot_type=args.robot_type, overwrite=args.overwrite,
+                             max_frame_age_ms=args.max_frame_age_ms)
     except ExportError as e:
         print(f"error [{e.code}]: {e}", file=sys.stderr)
         for ep in e.episodes:
@@ -588,6 +589,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--snapshot", help="export the train rows of a snapshot")
     e.add_argument("--fps", type=float, help="required for episodes not imported from LeRobot")
     e.add_argument("--robot-type")
+    e.add_argument("--max-frame-age-ms", type=float,
+                   help="oldest camera frame a step may get (default 50, or 1.5 frame periods)")
     e.add_argument("--overwrite", action="store_true")
     e.set_defaults(func=cmd_export)
 

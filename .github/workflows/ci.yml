@@ -72,9 +72,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install --extra-index-url https://download.pytorch.org/whl/cpu "lerobot[dataset]==0.7.1" pytest gymnasium
+      - run: pip install --extra-index-url https://download.pytorch.org/whl/cpu "lerobot[dataset]==0.7.1" pytest gymnasium h5py
       - run: pip install --no-deps -e .
-      - run: pytest -q tests/test_lerobot.py tests/test_m2.py
+      - run: pytest -q tests/test_lerobot.py tests/test_m2.py tests/test_video.py
         env:
           HF_HUB_OFFLINE: "1"
 

@@ -28,7 +28,7 @@ import json
 import math
 import os
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -56,6 +56,7 @@ from robotdata_sdk.snapshots import (
     publish,
     require_available,
 )
+from robotdata_sdk.storage import STEPS_STREAM
 
 if TYPE_CHECKING:
     from robotdata_sdk.dataset import Dataset
@@ -134,7 +135,11 @@ def epoch_order(ids: list[str], seed: int, epoch: int, composition_hash: str) ->
 class SampleReader:
     """Map-style access to samples by id. Picklable: each worker keeps its own cache."""
 
-    def __init__(self, root: Path, ids: list[str], mask: dict[str, bool], schema: SourceSchema):
+    def __init__(self, root: Path, ids: list[str], mask: dict[str, bool], schema: SourceSchema,
+                 cameras: tuple[str, ...] = (), image_size: tuple[int, int] | None = None,
+                 max_age_ns: int = 50_000_000):
+        self.cameras, self.image_size, self.max_age_ns = cameras, image_size, max_age_ns
+        self._size: dict[str, tuple[int, int]] = {}
         self.root = Path(root)
         self.ids = list(ids)
         self.mask = {i: mask[i] for i in self.ids}
@@ -143,7 +148,7 @@ class SampleReader:
 
     def __getstate__(self) -> dict[str, Any]:
         d = dict(self.__dict__)
-        d["_cache"] = {}
+        d["_cache"] = {}  # open video files do not travel to a worker
         return d
 
     def __len__(self) -> int:
@@ -151,15 +156,23 @@ class SampleReader:
 
     def _episode(self, episode_id: str) -> dict[str, Any]:
         if episode_id not in self._cache:
-            if len(self._cache) > 64:
-                self._cache.pop(next(iter(self._cache)))
+            if len(self._cache) > (8 if self.cameras else 64):
+                old = self._cache.pop(next(iter(self._cache)))
+                for v in old.get("_cams", {}).values():
+                    v.close()
             m = json.loads((self.root / "episodes" / episode_id / "manifest.json").read_bytes())
             cols = ["seq", "t_ns", "action_sent", *self.schema.obs_columns()]
-            tables = [pq.read_table(self.root / p["path"], columns=cols) for p in m["parts"]]
+            tables = [pq.read_table(self.root / p["path"], columns=cols) for p in m["parts"]
+                      if p["stream_id"] == STEPS_STREAM]
             data: dict[str, Any] = {}
             for c in cols:
                 data[c] = [v for t in tables for v in t[c].to_pylist()]
             data["_row"] = {s: i for i, s in enumerate(data["seq"])}
+            if self.cameras:
+                from robotdata_sdk.dataset import Dataset
+                have = Dataset(self.root).episode(episode_id).cameras
+                data["_cams"] = {c: have[c].keep_open(self.image_size)
+                                 for c in self.cameras if c in have}
             self._cache[episode_id] = data
         return self._cache[episode_id]
 
@@ -172,9 +185,32 @@ class SampleReader:
         for k, spec in self.schema.observation.items():
             obs[k] = np.asarray(data[f"observation.{k}"][r], dtype=spec.dtype).reshape(spec.shape)
         a = self.schema.action
-        return {"id": sid, "observation": obs, "t_ns": data["t_ns"][r],
+        more = {}
+        if self.cameras:
+            more["images"], more["image_mask"] = self._pictures(data, data["t_ns"][r])
+        return {**more, "id": sid, "observation": obs, "t_ns": data["t_ns"][r],
                 "action": np.asarray(data["action_sent"][r], dtype=a.dtype).reshape(a.shape),
                 "mask": self.mask[sid]}
+
+
+    def _pictures(self, data: dict[str, Any], t_ns: int) -> tuple[dict, dict]:
+        """The last frame not later than the step; too old or missing: zeros and mask False."""
+        images, ok = {}, {}
+        for c in self.cameras:
+            v = data["_cams"].get(c)
+            img = v.frames([t_ns], "last", self.max_age_ns)[0].image if v else None
+            if img is not None:
+                self._size.setdefault(c, img.shape[:2])
+                if img.shape[:2] != self._size[c]:
+                    raise RunError(f"camera {c} has pictures of different sizes; pass "
+                                   "image_size=(height, width)")
+            size = self.image_size or self._size.get(c) or \
+                ((v.height, v.width) if v and v.height else None)
+            if size is None:
+                raise RunError(f"camera {c}: size unknown; pass image_size=(height, width)")
+            images[c] = img if img is not None else np.zeros((*size, 3), np.uint8)
+            ok[c] = img is not None
+        return images, ok
 
 
 @dataclass
@@ -184,6 +220,8 @@ class Batch:
     action: Any
     mask: Any
     t_ns: Any
+    images: dict[str, Any] | None = None       # camera -> uint8 RGB (n, height, width, 3)
+    image_mask: dict[str, Any] | None = None   # False: no frame recent enough, zeros instead
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -195,7 +233,11 @@ def collate_numpy(samples: list[dict[str, Any]]) -> Batch:
                               for k in samples[0]["observation"]},
                  action=np.stack([s["action"] for s in samples]),
                  mask=np.asarray([s["mask"] for s in samples], dtype=bool),
-                 t_ns=np.asarray([s["t_ns"] for s in samples], dtype=np.int64))
+                 t_ns=np.asarray([s["t_ns"] for s in samples], dtype=np.int64),
+                 images={c: np.stack([s["images"][c] for s in samples])
+                         for c in samples[0]["images"]} if "images" in samples[0] else None,
+                 image_mask={c: np.asarray([s["image_mask"][c] for s in samples], dtype=bool)
+                             for c in samples[0]["images"]} if "images" in samples[0] else None)
 
 
 def collate_torch(samples: list[dict[str, Any]]) -> Batch:
@@ -204,7 +246,10 @@ def collate_torch(samples: list[dict[str, Any]]) -> Batch:
     b = collate_numpy(samples)
     return Batch(ids=b.ids, observation={k: torch.from_numpy(v) for k, v in b.observation.items()},
                  action=torch.from_numpy(b.action), mask=torch.from_numpy(b.mask),
-                 t_ns=torch.from_numpy(b.t_ns))
+                 t_ns=torch.from_numpy(b.t_ns),
+                 images=b.images and {k: torch.from_numpy(v) for k, v in b.images.items()},
+                 image_mask=b.image_mask and {k: torch.from_numpy(v)
+                                              for k, v in b.image_mask.items()})
 
 
 # --------------------------------------------------------------------------- epochs
@@ -220,7 +265,9 @@ class EpochView:
         self.snapshot = snap
         self.order = order
         self.position = position
-        self._reader = SampleReader(run.ds.root, order[position:], index.mask, index.schema)
+        self._reader = SampleReader(run.ds.root, order[position:], index.mask, index.schema,
+                                    run.cameras, run.image_size, snap.manifest["rule"].get(
+                                        "max_frame_age_ms", 50) * 1_000_000)
 
     @property
     def snapshot_id(self) -> str:
@@ -272,10 +319,16 @@ class TrainingRun:
                  snapshot_id: str | None = None, resume: bool = False,
                  auto_publish: bool = True, config: dict[str, Any] | None = None,
                  code_ref: str | None = None, split: str = "train",
+                 cameras: Iterable[str] = (), image_size: tuple[int, int] | None = None,
                  _info: dict[str, Any] | None = None):
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         self.ds = ds
+        self.cameras = tuple(cameras)
+        self.image_size = tuple(image_size) if image_size else None
+        if self.cameras:
+            from robotdata_sdk.video import need_av
+            need_av()
         self.run_id = run_id
         self.dir = ds.root / "runs" / run_id
         self.journal_path = self.dir / "journal.jsonl"

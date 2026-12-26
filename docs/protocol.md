@@ -27,7 +27,17 @@ nothing the client sends widens that scope.
 
 Episode ids are the client's UUIDs. Part paths inside an episode are the archive's own:
 `episodes/{e}/parts/{stream}-{n:06d}.parquet`, so the server copy of a dataset is itself a valid
-local archive.
+local archive. A camera is two streams: `cam.<name>` (`.mp4`, H.264, each part starts with a key
+frame) and `cam.<name>.idx` (Parquet: frame number, `t_ns` on the clock of the steps, part, position,
+device time). The manifest describes them under `cameras`.
+
+## Looking at cameras
+
+| Call | Answers |
+|---|---|
+| `GET /episodes/{e}/cameras` | cameras with frame times, holes, lost frames, synchronisation |
+| `GET /episodes/{e}/cameras/{c}/video` | one MP4 of the attempt, with Range |
+| `GET /episodes/{e}/frames?t_ns=&camera=&width=` | JPEG of the frames nearest to that moment |
 
 ## Errors
 

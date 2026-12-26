@@ -503,12 +503,18 @@ def _hf_type(spec: FieldSpec) -> tuple[pa.DataType, list[int]]:
 def export_lerobot(archive: str | Path, out: str | Path, *,
                    episode_ids: Iterable[str] | None = None, snapshot: str | None = None,
                    fps: float | None = None, robot_type: str | None = None,
-                   overwrite: bool = False) -> ExportReport:
+                   overwrite: bool = False, max_frame_age_ms: float | None = None
+                   ) -> ExportReport:
     """Write a new LeRobot v3 folder from archive episodes, then read it back and compare.
 
     The source archive is never modified. A final observation-only row (no action, as the
     Gymnasium wrapper writes it) cannot be represented in LeRobot and is left out and
     counted; any other row without an action makes the episode incompatible.
+
+    Cameras imported from LeRobot are copied as they are. Recorded cameras and raw HDF5 frames
+    are encoded (H.264): every step gets the last frame that is not later than it. An episode
+    where that frame is older than ``max_frame_age_ms`` (50 ms or one and a half frame periods)
+    somewhere is skipped, never filled up with a guess.
     """
     from robotdata_sdk.dataset import Dataset
 
@@ -600,20 +606,31 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
         features["next.success"] = {"dtype": "bool", "shape": [1], "names": None}
         arrow_fields.append(pa.field("next.success", pa.bool_()))
 
-    for e, _ in tables:
-        raw = [s["stream_id"] for s in e.manifest.get("streams", []) if s["kind"] != "video"]
-        if raw:
-            raise ExportError(
-                f"episode {e.episode_id} has cameras stored as raw frames ({raw}); exporting "
-                "them to LeRobot needs video encoding, which is not supported yet")
-    video_keys = sorted({s["stream_id"] for e, _ in tables
-                         for s in (e.manifest or {}).get("streams", []) if s["kind"] == "video"})
-    for e, _ in tables:
-        have = sorted(s["stream_id"] for s in e.manifest.get("streams", []))
+    encode = any(s["kind"] != "video" for e, _ in tables
+                 for s in e.manifest.get("streams", [])) or \
+        any(e.manifest.get("cameras") for e, _ in tables)
+    views = {e.episode_id: {_camera_key(k): v for k, v in e.cameras.items()}
+             for e, _ in tables} if encode else {}
+    cams = {e.episode_id: sorted(views[e.episode_id]) if encode else
+            sorted(s["stream_id"] for s in e.manifest.get("streams", [])) for e, _ in tables}
+    video_keys = cams[tables[0][0].episode_id]
+    for ep_id, have in cams.items():
         if have != video_keys:
-            raise ExportError(f"episode {e.episode_id} has cameras {have}, others "
+            raise ExportError(f"episode {ep_id} has cameras {have}, others "
                               f"{video_keys}; export episodes with the same cameras")
-    for key in video_keys:
+    if encode:
+        for key in video_keys:
+            sizes = {(v[key].height, v[key].width) for v in views.values()}
+            if len(sizes) > 1:
+                raise ExportError(f"camera {key} has pictures of different sizes: "
+                                  f"{sorted(sizes)}")
+            h, w = sizes.pop()
+            features[key] = {
+                "dtype": "video", "shape": [h, w, 3], "names": ["height", "width", "channels"],
+                "info": {"video.height": h, "video.width": w, "video.codec": "h264",
+                         "video.pix_fmt": "yuv420p", "video.is_depth_map": False,
+                         "video.fps": fps, "video.channels": 3, "has_audio": False}}
+    for key in video_keys if not encode else ():
         src_feat = (import_info or {}).get("features", {}).get(key)
         features[key] = src_feat or {"dtype": "video", "shape": None, "names": None}
     for name, dtype in (("timestamp", "float32"), ("frame_index", "int64"),
@@ -641,6 +658,13 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
         if any(a is None for a in d["action_sent"][:keep]) or keep == 0:
             report.skipped.append({"episode_id": ep.episode_id, "reason": "MISSING_ACTION"})
             continue
+        if encode:
+            late = {k: _late(v, d["t_ns"][:keep], max_frame_age_ms)
+                    for k, v in views[ep.episode_id].items()}
+            if any(late.values()):
+                report.skipped.append({"episode_id": ep.episode_id, "reason": "FRAMES_LOST",
+                                       "steps_without_a_recent_frame": late})
+                continue
         task = ep.meta.get("task") or ""
         tid = task_ids.setdefault(task, len(task_ids))
         exported_index = len(ep_rows)
@@ -666,7 +690,11 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
         row = {"episode_index": exported_index, "tasks": [task], "length": keep,
                "data/chunk_index": 0, "data/file_index": 0,
                "dataset_from_index": global_index, "dataset_to_index": global_index + keep}
-        for s in ep.manifest.get("streams", []):
+        for key in video_keys if encode else ():
+            row[f"videos/{key}/chunk_index"] = row[f"videos/{key}/file_index"] = 0
+            row[f"videos/{key}/from_timestamp"] = global_index / fps
+            row[f"videos/{key}/to_timestamp"] = (global_index + keep) / fps
+        for s in ep.manifest.get("streams", []) if not encode else ():
             fkey = (s["stream_id"], s["sha256"])
             if fkey not in video_files:
                 video_files[fkey] = sum(1 for k in video_files if k[0] == s["stream_id"])
@@ -701,6 +729,8 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
         shutil.copyfile(src["uri"], dst)
         if sha256_file(dst) != digest:
             raise ExportError(f"video {src['uri']} changed while exporting")
+    if encode:
+        _encode_cameras(out, video_keys, views, tables, report, fps)
     info = {
         "codebase_version": "v3.0", "fps": int(fps) if float(fps).is_integer() else fps,
         "features": features, "total_episodes": len(ep_rows), "total_frames": global_index,
@@ -718,8 +748,47 @@ def export_lerobot(archive: str | Path, out: str | Path, *,
         "exported_at_utc": utc_now_iso(), "sdk_version": __version__,
         "archive": str(Path(archive).resolve()), **report.to_dict()})
 
-    _verify_export(out, tables, report, obs_names, schema, video_keys)
+    _verify_export(out, tables, report, obs_names, schema, video_keys if not encode else [])
     return report
+
+
+def _camera_key(name: str) -> str:
+    return name if name.startswith("observation.") else f"observation.images.{name}"
+
+
+def _late(view: Any, t_ns: list[int], max_age_ms: float | None) -> int:
+    """Steps whose last frame is missing or too old."""
+    age = max_age_ms if max_age_ms is not None else max(50.0, 1500.0 / (view.fps or 30))
+    return sum(i is None for i in view.pick(t_ns, "last", round(age * 1e6)))
+
+
+def _encode_cameras(out: Path, keys: list[str], views: dict[str, Any], tables: list[Any],
+                    report: ExportReport, fps: float) -> None:
+    """One file per camera; frame k of an episode sits at from_timestamp + its step's time."""
+    from robotdata_sdk.video import Mp4Writer, need_av
+
+    steps = {e.episode_id: tb["t_ns"].to_pylist() for e, tb in tables}
+    for key in keys:
+        path = out / "videos" / key / "chunk-000" / "file-000.mp4"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        w = None
+        start = written = 0
+        for x in report.episodes:
+            view, ts = views[x["episode_id"]][key], steps[x["episode_id"]][:x["frames"]]
+            for a in range(0, len(ts), 64):
+                for t, f in zip(ts[a:a + 64], view.frames(ts[a:a + 64], "last"), strict=True):
+                    if f.image is None:
+                        raise ExportError(f"{x['episode_id']}: a frame of {key} cannot be read")
+                    if w is None:
+                        w = Mp4Writer(path, f.image.shape[1], f.image.shape[0], fps, crf=18)
+                    w.add(f.image, round(start / fps * 1e6 + t / 1e3))
+                    written += 1
+            start += x["frames"]
+        w.close()
+        with need_av().open(str(path)) as c:  # read back: nothing was lost in the encoder
+            got = sum(p.pts is not None for p in c.demux(c.streams.video[0]))
+        if got != written:
+            raise ExportError(f"camera {key}: {written} frames written, {got} read back")
 
 
 def _episode_end(ds: Any, episode_id: str) -> int:

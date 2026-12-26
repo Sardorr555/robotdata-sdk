@@ -20,6 +20,7 @@ from robotdata_sdk._version import __version__
 from robotdata_sdk.dataset import Dataset
 from robotdata_sdk.quality import Rule, interventions
 from robotdata_sdk.snapshots import PublishError, SnapshotUnavailable, history
+from robotdata_sdk.video import contact_sheet
 
 try:
     from pydantic import Field  # comes with mcp
@@ -41,7 +42,7 @@ reason what you saw. Existing datasets (LeRobot v3, HDF5, RLDS): `scan_dataset` 
 def build(root: Path, server: str | None = None, dataset: str | None = None,
           key_env: str = "ROBOTDATA_KEY") -> Any:
     try:
-        from mcp.server.mcpserver import MCPServer
+        from mcp.server.mcpserver import Image, MCPServer
         from mcp.server.mcpserver.exceptions import ToolError
         from mcp.types import ToolAnnotations
     except ImportError as e:
@@ -149,9 +150,12 @@ def build(root: Path, server: str | None = None, dataset: str | None = None,
 
     @tool(read, "Look at an episode")
     def view_episode(episode_id: str, archive: Archive = None, from_s: float | None = None,
-                     to_s: float | None = None, points: int = 40) -> dict[str, Any]:
-        """A recording in numbers: length, human corrections, lost steps, and for every signal
-        its range, largest jump and when, frozen or not, and a thinned-out course over time."""
+                     to_s: float | None = None, points: int = 40, frames: Annotated[int, Field(
+                         ge=0, le=8, description="moments to show from every camera")] = 5
+                     ) -> list[Any]:
+        """A recording in numbers and pictures: length, human corrections, lost steps, for every
+        signal its range, largest jump and when, frozen or not, a thinned-out course over time;
+        and what the cameras saw, evenly over the window. Give from_s and to_s to look closer."""
         ds = open_(archive)
         ep = ds.episode(episode(ds, episode_id))
         table = ep.read()
@@ -194,7 +198,8 @@ def build(root: Path, server: str | None = None, dataset: str | None = None,
             signals[col] = {"dimensions": dims, "course": [[_r(x) for x in full[i]]
                                                            for i in some]}
         a = ds.admissions()[ep.episode_id]
-        return {"id": ep.episode_id, "decision": a.decision, "reasons": a.reasons,
+        views = ep.cameras
+        facts = {"id": ep.episode_id, "decision": a.decision, "reasons": a.reasons,
                 "task": ep.meta.get("task"), "mode": ep.meta.get("mode"),
                 "outcome": ep.meta.get("outcome"), "length_s": sec(int(t[-1])),
                 "steps": len(t), "window_s": [sec(lo), sec(hi)],
@@ -203,7 +208,20 @@ def build(root: Path, server: str | None = None, dataset: str | None = None,
                 "lost_steps": [{"after_s": sec(int(t[keep[i]])),
                                 "steps": int(seq[i + 1] - seq[i] - 1)}
                                for i in np.nonzero(~whole)[0]],
-                "course_t_s": [sec(int(t[i])) for i in some], "signals": signals}
+                "course_t_s": [sec(int(t[i])) for i in some], "signals": signals,
+                "cameras": {n: {"frames": len(v.t_ns), "lost": v.lost, "fps": v.fps,
+                                "synced": v.synced, "holes": [
+                                    {"after_s": sec(g["after_ns"]), "before_s": sec(
+                                        g["before_ns"])} for g in v.gaps()[:20]]}
+                            for n, v in views.items()}}
+        if not views or not frames:
+            return [facts]
+        at = [int(x) for x in np.linspace(t[keep[0]], t[keep[-1]], frames)]
+        try:
+            return [facts, Image(data=contact_sheet(dict(list(views.items())[:4]), at),
+                                 format="jpeg")]
+        except (ImportError, OSError, ValueError) as e:
+            return [{**facts, "pictures": f"cannot be shown: {e}"}]
 
     @tool(read, "Check the files")
     def verify(archive: Archive = None) -> str:
@@ -242,13 +260,17 @@ def build(root: Path, server: str | None = None, dataset: str | None = None,
     def rules(archive: Archive = None,
               corrections: Literal["review", "accept"] | None = None,
               accept_failures: bool | None = None, allowed_sources: list[str] | None = None,
-              allowed_models: list[str] | None = None) -> dict[str, Any]:
-        """Show the admission rules; change those that are given ([] lifts a limit)."""
+              allowed_models: list[str] | None = None,
+              required_cameras: list[str] | None = None) -> dict[str, Any]:
+        """Show the admission rules; change those that are given ([] lifts a limit). Episodes
+        without a required camera, with an unsynchronised one or with a long hole go to
+        review."""
         ds = open_(archive)
         d = ds.rule.to_dict()
         new = {**d, **{k: v for k, v in {
             "corrections": corrections, "accept_failures": accept_failures,
-            "allowed_sources": allowed_sources, "allowed_policies": allowed_models}.items()
+            "allowed_sources": allowed_sources, "allowed_policies": allowed_models,
+            "required_cameras": required_cameras}.items()
             if v is not None}}
         if new != d:
             ds.set_rule(Rule.from_dict(new))

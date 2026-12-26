@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 
 from robotdata_sdk._util import read_json, sha256_file
 from robotdata_sdk.schema import SourceSchema
-from robotdata_sdk.storage import Layout, read_manifest
+from robotdata_sdk.storage import STEPS_STREAM, Layout, is_video_stream, read_manifest
 
 
 @dataclass
@@ -54,11 +54,20 @@ class Episode:
         m, _ = read_manifest(self.dataset.layout, self.episode_id)
         return m
 
+    @property
+    def cameras(self) -> dict:
+        """Cameras by name (see video.CameraView): ``ep.cameras["top"].frames([t_ns])``."""
+        from robotdata_sdk.video import cameras
+
+        return cameras(self)
+
     def part_paths(self) -> list[Path]:
-        """Parts from the manifest, or (for incomplete episodes) whatever is durable on disk."""
+        """Parts of the steps from the manifest, or (for incomplete episodes) whatever is
+        durable on disk."""
         m = self.manifest
         if m is not None:
-            return [self.dataset.root / p["path"] for p in m["parts"]]
+            return [self.dataset.root / p["path"] for p in m["parts"]
+                    if p["stream_id"] == STEPS_STREAM]
         parts_dir = self.dataset.layout.episode_dir(self.episode_id) / "parts"
         return sorted(parts_dir.glob("steps-*.parquet")) if parts_dir.exists() else []
 
@@ -231,6 +240,7 @@ class Dataset:
             chk.issues.append(Issue(err, "manifest checksum does not match",
                                     self.layout.rel(self.layout.manifest_file(episode_id))))
         covered = 0
+        frames: dict[str, int] = {}
         for p in manifest["parts"]:
             path = self.root / p["path"]
             if not path.exists():
@@ -238,6 +248,12 @@ class Dataset:
                 continue
             if path.stat().st_size != p["bytes"] or sha256_file(path) != p["sha256"]:
                 chk.issues.append(Issue("HASH_MISMATCH", "part content changed", p["path"]))
+                continue
+            if is_video_stream(p["stream_id"]):
+                with open(path, "rb") as f:
+                    if f.read(8)[4:] != b"ftyp":
+                        chk.issues.append(Issue("DECODE_FAILED", "not an MP4 file", p["path"]))
+                frames[p["stream_id"]] = frames.get(p["stream_id"], 0) + p["rows"]
                 continue
             try:
                 n = pq.ParquetFile(path).metadata.num_rows
@@ -247,8 +263,15 @@ class Dataset:
             if n != p["rows"]:
                 chk.issues.append(Issue("DECODE_FAILED", f"{n} rows, manifest says {p['rows']}",
                                         p["path"]))
-            covered += p["rows"]
+            if p["stream_id"] == STEPS_STREAM:
+                covered += p["rows"]
+            else:
+                key = p["stream_id"].removesuffix(".idx")
+                frames[key] = frames.get(key, 0) - p["rows"]
         chk.rows = covered
+        told = {f"cam.{c['name']}" for c in manifest.get("cameras", [])}
+        if not chk.issues and (any(frames.values()) or set(frames) - told):
+            chk.issues.append(Issue("MISSING_PART", "camera video and its frame index differ"))
         for st in manifest.get("streams", []):
             src = Path(st["uri"])
             if not src.is_absolute():

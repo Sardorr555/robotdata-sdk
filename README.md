@@ -14,8 +14,8 @@ pip install "robotdata-sdk @ git+https://github.com/Sardorr555/robotdata-sdk"
 robotdata doctor
 ```
 
-Only numpy and pyarrow come with it. Add what you need: `robotdata-sdk[torch]`, `[gym]`, `[hdf5]`,
-`[rlds]`, `[lerobot]`.
+Only numpy and pyarrow come with it. Add what you need: `robotdata-sdk[video]` (cameras),
+`[torch]`, `[gym]`, `[hdf5]`, `[rlds]`, `[lerobot]`.
 
 ## Quick start
 
@@ -48,6 +48,33 @@ rec.try_log({"observation": {"state": q, "gripper": g}, "action_sent": cmd,
 rec.end_episode(outcome="success")
 rec.close()
 ```
+
+### Cameras
+
+```python
+from robotdata_sdk import Camera, Recorder
+
+rec = Recorder.local("./runs", source="arm-01", schema=schema,
+                     cameras={"top": Camera(fps=30), "wrist": Camera(fps=30, pixel_format="bgr24")})
+rec.start_episode("pick", mode="demonstration")
+rec.try_log_frame("top", image)          # uint8 (height, width, 3); returns at once
+```
+
+Encoding (H.264) runs in a thread per camera and does not hold up the control loop. A frame it
+cannot keep up with is "dropped" and stays visible as a hole. Pass `t_ns` if you know when the
+frame was taken. A camera with its own clock gets `Camera(clock="device", offset_ns=...)` and
+`device_t_ns`; without the offset it is marked as not synchronised.
+
+```python
+ep.cameras["top"].frames([t_ns])         # nearest frame, the earlier one of two equals
+ds.set_rule(Rule(required_cameras=("top",)))   # blind or unsynchronised attempts go to review
+ds.training_run("exp", cameras=["top"], image_size=(224, 224))
+# batch.images["top"]: the last frame not later than the step; batch.image_mask: False if it is
+# older than 50 ms (max_frame_age_ms in the rule)
+```
+
+Encoding uses the x264 inside [PyAV](https://pyav.org), a separate package under its own licences
+(x264 is GPL); mind them if you ship a closed product with it inside.
 
 No task events in your app? Let the motion profile cut episodes (start at |ω| > 0.05 rad/s for
 200 ms with 1 s of pre-roll, stop after 3 s below 0.02 rad/s), or cut 60 s technical segments:
